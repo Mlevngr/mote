@@ -11,10 +11,12 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
 import com.mlevngr.inknote.appearance.AppearancePreferences
+import com.mlevngr.inknote.sync.SyncMassDeletionException
 import com.mlevngr.inknote.sync.WebDavConfig
 import com.mlevngr.inknote.sync.WebDavEndpoint
 import com.mlevngr.inknote.sync.WebDavPreferences
 import com.mlevngr.inknote.sync.WebDavSyncManager
+import com.mlevngr.inknote.ui.MassDeletionDialog
 import com.mlevngr.inknote.ui.SystemBarInsets
 import java.util.concurrent.Executors
 
@@ -71,10 +73,13 @@ class WebDavSettingsActivity : SkinnableActivity() {
         }
     }
 
-    private fun syncNow() {
+    private fun syncNow(allowMassDeletion: Boolean = false) {
         val config = readAndSave() ?: return
-        runOperation(getString(R.string.webdav_syncing)) {
-            val report = WebDavSyncManager(this).sync(config)
+        runOperation(
+            getString(R.string.webdav_syncing),
+            onMassDeletion = { syncNow(allowMassDeletion = true) }
+        ) {
+            val report = WebDavSyncManager(this).sync(config, allowMassDeletion)
             getString(
                 R.string.webdav_sync_result,
                 endpointLabel(report.endpoint.kind),
@@ -111,7 +116,11 @@ class WebDavSettingsActivity : SkinnableActivity() {
         )
     }
 
-    private fun runOperation(progress: String, operation: () -> String) {
+    private fun runOperation(
+        progress: String,
+        onMassDeletion: (() -> Unit)? = null,
+        operation: () -> String
+    ) {
         setBusy(true)
         status.text = progress
         io.execute {
@@ -120,6 +129,10 @@ class WebDavSettingsActivity : SkinnableActivity() {
                 if (isFinishing || isDestroyed) return@post
                 setBusy(false)
                 status.text = result.getOrElse(WebDavSyncManager::safeMessage)
+                val error = result.exceptionOrNull()
+                if (error is SyncMassDeletionException && onMassDeletion != null) {
+                    MassDeletionDialog.show(this, error, onMassDeletion)
+                }
             }
         }
     }

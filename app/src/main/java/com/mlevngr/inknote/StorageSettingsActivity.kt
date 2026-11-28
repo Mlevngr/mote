@@ -11,7 +11,9 @@ import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
 import com.mlevngr.inknote.appearance.AppearancePreferences
 import com.mlevngr.inknote.storage.SharedStorageManager
+import com.mlevngr.inknote.sync.SyncMassDeletionException
 import com.mlevngr.inknote.sync.WebDavSyncReport
+import com.mlevngr.inknote.ui.MassDeletionDialog
 import com.mlevngr.inknote.ui.SystemBarInsets
 import java.util.concurrent.Executors
 
@@ -58,7 +60,7 @@ class StorageSettingsActivity : SkinnableActivity() {
     }
 
     private fun configureFolder(uri: Uri) {
-        runOperation { manager.configure(uri) }
+        runOperation { allowMassDeletion -> manager.configure(uri, allowMassDeletion) }
     }
 
     private fun synchronize() {
@@ -66,14 +68,17 @@ class StorageSettingsActivity : SkinnableActivity() {
             status.setText(R.string.shared_storage_choose_first)
             return
         }
-        runOperation { requireNotNull(manager.syncIfConfigured()) }
+        runOperation { allowMassDeletion -> requireNotNull(manager.syncIfConfigured(allowMassDeletion)) }
     }
 
-    private fun runOperation(operation: () -> WebDavSyncReport) {
+    private fun runOperation(
+        allowMassDeletion: Boolean = false,
+        operation: (allowMassDeletion: Boolean) -> WebDavSyncReport
+    ) {
         setBusy(true)
         status.setText(R.string.shared_storage_syncing)
         io.execute {
-            val result = runCatching(operation)
+            val result = runCatching { operation(allowMassDeletion) }
             main.post {
                 if (isFinishing || isDestroyed) return@post
                 setBusy(false)
@@ -90,6 +95,9 @@ class StorageSettingsActivity : SkinnableActivity() {
                     },
                     onFailure = { error ->
                         status.text = error.message ?: getString(R.string.shared_storage_failed)
+                        if (error is SyncMassDeletionException) {
+                            MassDeletionDialog.show(this, error) { runOperation(true, operation) }
+                        }
                     }
                 )
             }

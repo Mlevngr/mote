@@ -19,13 +19,13 @@ class SharedStorageManager(context: Context) {
 
     val treeUri: Uri? get() = preferences.treeUri
 
-    fun configure(treeUri: Uri): WebDavSyncReport = synchronized(SYNC_LOCK) {
+    fun configure(treeUri: Uri, allowMassDeletion: Boolean = false): WebDavSyncReport = synchronized(SYNC_LOCK) {
         requireSafeSharedTree(treeUri)
         val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
         val previousTreeUri = preferences.treeUri
         appContext.contentResolver.takePersistableUriPermission(treeUri, flags)
         try {
-            val report = sync(treeUri)
+            val report = sync(treeUri, allowMassDeletion)
             preferences.save(treeUri)
             if (previousTreeUri != null && previousTreeUri != treeUri) {
                 runCatching {
@@ -41,9 +41,10 @@ class SharedStorageManager(context: Context) {
         }
     }
 
-    fun syncIfConfigured(): WebDavSyncReport? = synchronized(SYNC_LOCK) {
-        preferences.treeUri?.let(::sync)
-    }
+    fun syncIfConfigured(allowMassDeletion: Boolean = false): WebDavSyncReport? =
+        synchronized(SYNC_LOCK) {
+            preferences.treeUri?.let { sync(it, allowMassDeletion) }
+        }
 
     fun displayName(): String? {
         val uri = preferences.treeUri ?: return null
@@ -58,10 +59,12 @@ class SharedStorageManager(context: Context) {
         )?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
     }
 
-    private fun sync(treeUri: Uri): WebDavSyncReport = WebDavSyncEngine(root, state).sync(
-        SharedDocumentRemote(appContext.contentResolver, treeUri),
-        "shared-document-tree:$treeUri"
-    )
+    private fun sync(treeUri: Uri, allowMassDeletion: Boolean): WebDavSyncReport =
+        WebDavSyncEngine(root, state).sync(
+            SharedDocumentRemote(appContext.contentResolver, treeUri),
+            "shared-document-tree:$treeUri",
+            allowMassDeletion
+        )
 
     private fun requireSafeSharedTree(candidate: Uri) {
         val backup = BackupPreferences(appContext).treeUri ?: return

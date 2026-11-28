@@ -3,6 +3,8 @@ package com.mlevngr.inknote.storage
 import android.content.ContentResolver
 import android.net.Uri
 import android.provider.DocumentsContract
+import com.mlevngr.inknote.sync.RemoteChangedException
+import com.mlevngr.inknote.sync.RemoteExpectation
 import com.mlevngr.inknote.sync.RemoteFile
 import com.mlevngr.inknote.sync.SyncPathPolicy
 import com.mlevngr.inknote.sync.WebDavEndpoint
@@ -63,12 +65,13 @@ internal class SharedDocumentRemote(
         }
     }
 
-    override fun upload(path: String, source: File): RemoteFile {
+    override fun upload(path: String, source: File, expectation: RemoteExpectation?): RemoteFile {
         val normalized = SyncPathPolicy.normalize(path)
         val segments = normalized.split('/')
         val parent = ensureDirectories(segments.dropLast(1))
         val existing = findChild(parent.documentId, segments.last())
         require(existing == null || !existing.isDirectory) { "共享目录中存在同名文件夹" }
+        requireExpectation(normalized, existing, expectation)
         val target = existing ?: createDocument(
             parent.documentId,
             mimeType(segments.last()),
@@ -83,14 +86,34 @@ internal class SharedDocumentRemote(
         return remoteFile(normalized, updated)
     }
 
-    override fun delete(path: String) {
+    override fun delete(path: String, expectation: RemoteExpectation?) {
         val normalized = SyncPathPolicy.normalize(path)
+        nodesByPath.remove(normalized)
         val node = findNode(normalized) ?: return
+        requireExpectation(normalized, node, expectation)
         check(DocumentsContract.deleteDocument(resolver, node.uri)) {
             "无法删除共享文件：$normalized"
         }
         nodesByPath.remove(normalized)
         pruneEmptyParents(normalized.substringBeforeLast('/', ""))
+    }
+
+    /**
+     * Other apps can edit the shared folder while Mote syncs. Re-read the document right before
+     * writing so an edit made after listing is never overwritten or deleted.
+     */
+    private fun requireExpectation(path: String, existing: DocumentNode?, expectation: RemoteExpectation?) {
+        when (expectation) {
+            null -> Unit
+            RemoteExpectation.Absent -> if (existing != null) throw RemoteChangedException(path)
+            is RemoteExpectation.Matches -> {
+                val current = existing?.let { queryDocument(it.documentId) }
+                    ?: throw RemoteChangedException(path)
+                if (remoteFile(path, current).version != expectation.version) {
+                    throw RemoteChangedException(path)
+                }
+            }
+        }
     }
 
     private fun ensureDirectories(segments: List<String>): DocumentNode {

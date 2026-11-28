@@ -108,6 +108,18 @@ class EditorActivity : SkinnableActivity() {
     private var pendingAssetTransfer: AssetTransfer? = null
     private val workspaceLock = Any()
 
+    /** Last note.md content this editor read or wrote; guarded by [workspaceLock]. */
+    private var persistedMarkdown: String? = null
+
+    /**
+     * Bumped whenever the document is replaced from disk, so saves captured from the previous
+     * document are dropped instead of overwriting the reloaded content. Written on the main
+     * thread while holding [workspaceLock].
+     */
+    @Volatile private var documentGeneration = 0
+    private var hasStarted = false
+    private var noteRemovedExternally = false
+
     private val openAsset = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let(::importAsset)
     }
@@ -138,7 +150,9 @@ class EditorActivity : SkinnableActivity() {
         library = NoteLibrary(this)
         val initialState = runCatching {
             NoteWorkspace(this, folderLocation, noteName).let {
-                it to MarkdownDocument.parse(it.load(DEFAULT_NOTE))
+                val markdown = it.load(DEFAULT_NOTE)
+                persistedMarkdown = markdown
+                it to MarkdownDocument.parse(markdown)
             }
         }.getOrElse {
             Toast.makeText(
@@ -820,7 +834,9 @@ class EditorActivity : SkinnableActivity() {
         saveTask = null
         return runCatching {
             synchronized(workspaceLock) {
-                workspace.save(document.markdown())
+                val markdown = document.markdown()
+                workspace.save(markdown)
+                persistedMarkdown = markdown
                 val renamed = library.renameNote(folderLocation, noteName, requested)
                 noteName = renamed.name
                 workspace = NoteWorkspace(this, folderLocation, noteName)
@@ -1170,11 +1186,72 @@ class EditorActivity : SkinnableActivity() {
     private fun scheduleSave() {
         saveTask?.let(main::removeCallbacks)
         val markdown = document.markdown()
+        val generation = documentGeneration
         saveTask = Runnable {
-            io.execute { synchronized(workspaceLock) { workspace.save(markdown) } }
+            io.execute { persist(markdown, generation) }
         }.also {
             main.postDelayed(it, SAVE_DELAY_MS)
         }
+    }
+
+    /** Runs on [io]. Skips stale and unchanged saves so they cannot clobber external edits. */
+    private fun persist(markdown: String, generation: Int) = synchronized(workspaceLock) {
+        if (noteRemovedExternally || generation != documentGeneration) return@synchronized
+        if (markdown == persistedMarkdown) return@synchronized
+        workspace.save(markdown)
+        persistedMarkdown = markdown
+    }
+
+    /**
+     * Shared-folder sync runs whenever the editor stops, and may bring in edits made by another
+     * app or device. Reload them on return instead of keeping a stale copy that the next save
+     * would write back over the newer file.
+     */
+    private fun reloadIfChangedExternally() {
+        val snapshot = document.markdown()
+        val generation = documentGeneration
+        io.execute {
+            val disk = synchronized(workspaceLock) {
+                if (generation != documentGeneration) return@execute
+                val current = workspace.readCurrent()
+                if (current == persistedMarkdown) return@execute
+                current
+            }
+            main.post {
+                if (isFinishing || isDestroyed) return@post
+                // Edits typed while the check ran win; they are saved over the external change.
+                if (generation != documentGeneration || document.markdown() != snapshot) return@post
+                if (disk == null) {
+                    synchronized(workspaceLock) {
+                        noteRemovedExternally = true
+                        documentGeneration++
+                    }
+                    saveTask?.let(main::removeCallbacks)
+                    saveTask = null
+                    Toast.makeText(this, R.string.note_removed_externally, Toast.LENGTH_LONG).show()
+                    finish()
+                    return@post
+                }
+                synchronized(workspaceLock) {
+                    persistedMarkdown = disk
+                    documentGeneration++
+                }
+                applyExternalMarkdown(disk)
+            }
+        }
+    }
+
+    private fun applyExternalMarkdown(markdown: String) {
+        saveTask?.let(main::removeCallbacks)
+        saveTask = null
+        updateHistoryFocus()
+        document = MarkdownDocument.parse(markdown)
+        lastActiveLine = lastActiveLine.coerceIn(0, (document.size - 1).coerceAtLeast(0))
+        // Structural step, so undo can bring back the version that was open before.
+        recordHistory(MarkdownHistoryKind.Structural, null, 0)
+        if (mode == EditorMode.Edit) enterReadMode() else refreshRows()
+        updateHistoryButtons()
+        Toast.makeText(this, R.string.note_reloaded_externally, Toast.LENGTH_SHORT).show()
     }
 
     private fun importAsset(uri: Uri) {
@@ -1435,13 +1512,24 @@ class EditorActivity : SkinnableActivity() {
         return super.onKeyDown(keyCode, event)
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (!hasStarted) {
+            hasStarted = true
+            return
+        }
+        if (!::document.isInitialized || !::workspace.isInitialized) return
+        reloadIfChangedExternally()
+    }
+
     override fun onStop() {
         super.onStop()
-        if (!::document.isInitialized || !::workspace.isInitialized) return
+        if (!::document.isInitialized || !::workspace.isInitialized || noteRemovedExternally) return
         commitTitleRename()
         val markdown = document.markdown()
+        val generation = documentGeneration
         io.execute {
-            synchronized(workspaceLock) { workspace.save(markdown) }
+            persist(markdown, generation)
             runCatching { SharedStorageManager(applicationContext).syncIfConfigured() }
         }
     }

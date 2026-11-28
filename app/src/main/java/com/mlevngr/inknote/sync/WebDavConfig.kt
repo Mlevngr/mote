@@ -69,5 +69,7 @@ data class WebDavSyncReport(
     val downloaded: Int,
     val deletedLocal: Int,
     val deletedRemote: Int,
-    val conflicts: Int
+    val conflicts: Int,
+    /** Files skipped because the remote copy changed during this sync; retried next time. */
+    val deferred: Int = 0
 )

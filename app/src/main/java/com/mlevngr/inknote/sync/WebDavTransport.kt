@@ -29,13 +29,25 @@ data class RemoteFile(
     val size: Long
 )
 
+/** What the sync engine believes about a remote file when it writes or deletes it. */
+sealed interface RemoteExpectation {
+    /** The file must not exist yet. */
+    data object Absent : RemoteExpectation
+
+    /** The file must still be at the version seen in the listing. */
+    data class Matches(val version: String) : RemoteExpectation
+}
+
+/** The remote file no longer matches the expectation; nothing was written or deleted. */
+class RemoteChangedException(path: String) : IOException("远端文件已在同步期间被修改：$path")
+
 interface WebDavRemote {
     val endpoint: WebDavEndpoint
     fun ensureRoot()
     fun listFiles(): List<RemoteFile>
     fun download(path: String, destination: File)
-    fun upload(path: String, source: File): RemoteFile
-    fun delete(path: String)
+    fun upload(path: String, source: File, expectation: RemoteExpectation? = null): RemoteFile
+    fun delete(path: String, expectation: RemoteExpectation? = null)
 }
 
 class WebDavHttpException(
@@ -112,21 +124,49 @@ class WebDavTransport(
         }
     }
 
-    override fun upload(path: String, source: File): RemoteFile {
+    override fun upload(path: String, source: File, expectation: RemoteExpectation?): RemoteFile {
         val normalized = SyncPathPolicy.normalize(path)
         ensureParentCollections(normalized)
         val request = requestBuilder(urlFor(normalized, collection = false))
+            .applyPrecondition(expectation)
             .put(source.asRequestBody(OCTET_STREAM))
             .build()
-        execute(request).close()
+        executeConditional(request, normalized).close()
         return stat(normalized)
     }
 
-    override fun delete(path: String) {
-        val request = requestBuilder(urlFor(SyncPathPolicy.normalize(path), collection = false))
+    override fun delete(path: String, expectation: RemoteExpectation?) {
+        val normalized = SyncPathPolicy.normalize(path)
+        val request = requestBuilder(urlFor(normalized, collection = false))
+            .applyPrecondition(expectation)
             .delete()
             .build()
-        execute(request).close()
+        try {
+            executeConditional(request, normalized).close()
+        } catch (error: WebDavHttpException) {
+            // Already gone on the server: the desired end state is reached.
+            if (error.statusCode != 404) throw error
+        }
+    }
+
+    /**
+     * Strong ETags make PUT/DELETE fail with 412 instead of silently overwriting a change made
+     * by another device after listing. Weak ETags and the modified-time fallback cannot be used
+     * with If-Match, so those writes stay unconditional as before.
+     */
+    private fun Request.Builder.applyPrecondition(expectation: RemoteExpectation?): Request.Builder =
+        when (expectation) {
+            RemoteExpectation.Absent -> header("If-None-Match", "*")
+            is RemoteExpectation.Matches ->
+                if (isStrongEtag(expectation.version)) header("If-Match", expectation.version) else this
+            null -> this
+        }
+
+    private fun executeConditional(request: Request, path: String): Response = try {
+        execute(request)
+    } catch (error: WebDavHttpException) {
+        if (error.statusCode == 412) throw RemoteChangedException(path)
+        throw error
     }
 
     private fun stat(path: String): RemoteFile {
@@ -225,6 +265,9 @@ class WebDavTransport(
             <d:propfind xmlns:d="DAV:">
               <d:prop><d:resourcetype/><d:getetag/><d:getlastmodified/><d:getcontentlength/></d:prop>
             </d:propfind>"""
+
+        internal fun isStrongEtag(version: String): Boolean =
+            version.length >= 2 && version.startsWith('"') && version.endsWith('"')
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(3, TimeUnit.SECONDS)

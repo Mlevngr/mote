@@ -138,6 +138,8 @@
     <string name="delete_folder">删除文件夹</string>
     <string name="delete_folder_confirmation">将“%1$s”以及其中的所有笔记和附件移入回收站吗？保留期内可以恢复。</string>
     <string name="folder_deleted">文件夹已移入回收站</string>
+    <string name="note_reloaded_externally">已载入此笔记在其他位置的修改，可撤回</string>
+    <string name="note_removed_externally">此笔记已在其他位置被删除</string>
     <string name="open_failed">无法打开：%1$s</string>
     <string name="unknown_error">未知错误</string>
     <string name="appearance">外观与布局</string>
@@ -243,6 +245,9 @@
     <string name="webdav_syncing">正在同步；将优先尝试内网地址…</string>
     <string name="webdav_test_success">%1$s：%2$s</string>
     <string name="webdav_test_failed">%1$s：%2$s</string>
+    <string name="sync_mass_deletion_title">确认大量删除？</string>
+    <string name="sync_mass_deletion_message">本次同步将删除本机 %1$d 个文件、远端 %2$d 个文件（共 %3$d 个已同步文件）。\n\n这通常表示另一端被清空、未挂载或换成了其他目录。只有确认这些删除确实是你本人操作时才继续；否则请取消并检查另一端。</string>
+    <string name="sync_mass_deletion_confirm">仍然同步</string>
     <string name="webdav_sync_result">已通过%1$s完成同步\n上传 %2$d · 下载 %3$d · 本地删除 %4$d · 远端删除 %5$d · 冲突 %6$d</string>
     <string name="webdav_internal">内网地址</string>
     <string name="webdav_external">外网地址</string>

@@ -29,6 +29,11 @@ class NoteWorkspace(context: Context, folderLocation: FolderLocation, private va
         separated
     }
 
+    /** Current note.md content, or null if the note was removed (for example by sync). */
+    fun readCurrent(): String? = VaultOperationLock.withLock {
+        markdownFile.takeIf(File::isFile)?.readText()
+    }
+
     fun save(markdown: String) {
         AtomicFileWriter.writeText(markdownFile, markdown)
     }

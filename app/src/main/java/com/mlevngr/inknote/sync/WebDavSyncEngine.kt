@@ -7,135 +7,225 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/**
+ * Raised before any file is touched when a sync would delete a large share of the library.
+ * This usually means the other side was wiped, unmounted or replaced, not that the user
+ * deleted most notes; callers must ask the user before retrying with `allowMassDeletion`.
+ */
+class SyncMassDeletionException(
+    val localDeletions: Int,
+    val remoteDeletions: Int,
+    val trackedFiles: Int
+) : IllegalStateException(
+    buildString {
+        append("同步已暂停：")
+        if (localDeletions > 0) append("本次将删除本机 $localDeletions 个文件")
+        if (localDeletions > 0 && remoteDeletions > 0) append("，")
+        if (remoteDeletions > 0) append("本次将删除远端 $remoteDeletions 个文件")
+        append("（共 $trackedFiles 个已同步文件）。为防止误删，请在同步设置页手动同步并确认。")
+    }
+)
+
 class WebDavSyncEngine(
     private val root: File,
     private val state: WebDavSyncState,
     private val now: () -> Long = System::currentTimeMillis
 ) {
     private val conflictNotes = mutableMapOf<String, File>()
+    private val hashes = mutableMapOf<String, String>()
 
-    fun sync(transport: WebDavRemote, identity: String): WebDavSyncReport =
-        VaultOperationLock.withLock { syncUnlocked(transport, identity) }
+    fun sync(
+        transport: WebDavRemote,
+        identity: String,
+        allowMassDeletion: Boolean = false
+    ): WebDavSyncReport = VaultOperationLock.withLock {
+        syncUnlocked(transport, identity, allowMassDeletion)
+    }
 
-    private fun syncUnlocked(transport: WebDavRemote, identity: String): WebDavSyncReport {
+    private fun syncUnlocked(
+        transport: WebDavRemote,
+        identity: String,
+        allowMassDeletion: Boolean
+    ): WebDavSyncReport {
         root.mkdirs()
         conflictNotes.clear()
+        hashes.clear()
         ensureFolderMarkers()
         transport.ensureRoot()
         val remote = transport.listFiles().associateBy(RemoteFile::path)
         val local = localFiles()
         val previous = state.load(identity)
-        val updated = mutableMapOf<String, WebDavSyncRecord>()
+        if (!allowMassDeletion) guardAgainstMassDeletion(local, remote, previous)
+
+        // Records are updated per file and flushed periodically, so an interrupted sync
+        // resumes from what actually happened instead of re-judging finished files.
+        val records = previous.toMutableMap()
+        var pendingFlush = 0
+        fun record(path: String, value: WebDavSyncRecord?) {
+            if (value == null) records.remove(path) else records[path] = value
+            if (++pendingFlush >= FLUSH_INTERVAL) {
+                state.save(identity, records)
+                pendingFlush = 0
+            }
+        }
+
         var uploaded = 0
         var downloaded = 0
         var deletedLocal = 0
         var deletedRemote = 0
         var conflicts = 0
+        var deferred = 0
 
-        (local.keys + remote.keys + previous.keys).toSortedSet().forEach { path ->
-            val localFile = local[path]
-            val remoteFile = remote[path]
-            val record = previous[path]
-            when {
-                localFile != null && remoteFile != null -> {
-                    val localHash = sha256(localFile)
-                    val localChanged = record != null && record.localHash != localHash
-                    val remoteChanged = record != null && record.remoteVersion != remoteFile.version
+        try {
+            (local.keys + remote.keys + previous.keys).toSortedSet().forEach { path ->
+                val localFile = local[path]
+                val remoteFile = remote[path]
+                val previousRecord = previous[path]
+                try {
                     when {
-                        record == null -> {
-                            val remoteCopy = downloadTemporary(transport, path)
-                            val remoteHash = sha256(remoteCopy)
-                            if (remoteHash != localHash) {
-                                preserveConflict(path, remoteCopy)
-                                conflicts++
-                                val uploadedFile = transport.upload(path, localFile)
-                                uploaded++
-                                updated[path] = WebDavSyncRecord(localHash, uploadedFile.version)
-                            } else {
-                                remoteCopy.delete()
-                                updated[path] = WebDavSyncRecord(localHash, remoteFile.version)
+                        localFile != null && remoteFile != null -> {
+                            val localHash = hash(path, localFile)
+                            val localChanged = previousRecord != null && previousRecord.localHash != localHash
+                            val remoteChanged = previousRecord != null &&
+                                previousRecord.remoteVersion != remoteFile.version
+                            when {
+                                previousRecord == null || (localChanged && remoteChanged) -> {
+                                    val remoteCopy = downloadTemporary(transport, path)
+                                    if (sha256(remoteCopy) == localHash) {
+                                        remoteCopy.delete()
+                                        record(path, WebDavSyncRecord(localHash, remoteFile.version))
+                                    } else {
+                                        preserveConflict(path, remoteCopy)
+                                        conflicts++
+                                        val uploadedFile = transport.upload(
+                                            path, localFile, RemoteExpectation.Matches(remoteFile.version)
+                                        )
+                                        uploaded++
+                                        record(path, WebDavSyncRecord(localHash, uploadedFile.version))
+                                    }
+                                }
+                                remoteChanged -> {
+                                    transport.download(path, localFile)
+                                    hashes.remove(path)
+                                    downloaded++
+                                    record(path, WebDavSyncRecord(sha256(localFile), remoteFile.version))
+                                }
+                                localChanged -> {
+                                    val uploadedFile = transport.upload(
+                                        path, localFile, RemoteExpectation.Matches(remoteFile.version)
+                                    )
+                                    uploaded++
+                                    record(path, WebDavSyncRecord(localHash, uploadedFile.version))
+                                }
+                                else -> Unit
                             }
                         }
-                        localChanged && remoteChanged -> {
-                            preserveConflict(path, downloadTemporary(transport, path))
-                            conflicts++
-                            val uploadedFile = transport.upload(path, localFile)
-                            uploaded++
-                            updated[path] = WebDavSyncRecord(localHash, uploadedFile.version)
+                        localFile != null && previousRecord != null -> {
+                            val localHash = hash(path, localFile)
+                            if (localHash == previousRecord.localHash) {
+                                if (localFile.delete()) {
+                                    deletedLocal++
+                                    pruneEmptyParents(localFile.parentFile)
+                                }
+                                record(path, null)
+                            } else {
+                                val uploadedFile = transport.upload(path, localFile, RemoteExpectation.Absent)
+                                uploaded++
+                                conflicts++
+                                record(path, WebDavSyncRecord(localHash, uploadedFile.version))
+                            }
                         }
-                        remoteChanged -> {
-                            transport.download(path, localFile)
+                        localFile != null -> {
+                            val localHash = hash(path, localFile)
+                            val uploadedFile = transport.upload(path, localFile, RemoteExpectation.Absent)
+                            uploaded++
+                            record(path, WebDavSyncRecord(localHash, uploadedFile.version))
+                        }
+                        remoteFile != null && previousRecord != null -> {
+                            if (remoteFile.version != previousRecord.remoteVersion) {
+                                preserveConflict(path, downloadTemporary(transport, path))
+                                conflicts++
+                            }
+                            transport.delete(path, RemoteExpectation.Matches(remoteFile.version))
+                            deletedRemote++
+                            record(path, null)
+                        }
+                        remoteFile != null -> {
+                            val destination = SyncPathPolicy.resolve(root, path)
+                            transport.download(path, destination)
                             downloaded++
-                            updated[path] = WebDavSyncRecord(sha256(localFile), remoteFile.version)
+                            record(path, WebDavSyncRecord(sha256(destination), remoteFile.version))
                         }
-                        localChanged -> {
-                            val uploadedFile = transport.upload(path, localFile)
-                            uploaded++
-                            updated[path] = WebDavSyncRecord(localHash, uploadedFile.version)
-                        }
-                        else -> updated[path] = requireNotNull(record)
+                        else -> record(path, null)
                     }
+                } catch (_: RemoteChangedException) {
+                    // The remote file changed after it was listed. Keep the previous record so
+                    // the next sync compares both sides again instead of overwriting it.
+                    deferred++
                 }
-                localFile != null && record != null -> {
-                    val localHash = sha256(localFile)
-                    if (localHash == record.localHash) {
-                        if (localFile.delete()) {
-                            deletedLocal++
-                            pruneEmptyParents(localFile.parentFile)
-                        }
-                    } else {
-                        val uploadedFile = transport.upload(path, localFile)
+            }
+            localFiles()
+                .filterKeys { it !in local && it !in records }
+                .forEach { (path, file) ->
+                    try {
+                        val uploadedFile = transport.upload(path, file, RemoteExpectation.Absent)
                         uploaded++
-                        conflicts++
-                        updated[path] = WebDavSyncRecord(localHash, uploadedFile.version)
+                        record(path, WebDavSyncRecord(sha256(file), uploadedFile.version))
+                    } catch (_: RemoteChangedException) {
+                        deferred++
                     }
                 }
-                localFile != null -> {
-                    val localHash = sha256(localFile)
-                    val uploadedFile = transport.upload(path, localFile)
-                    uploaded++
-                    updated[path] = WebDavSyncRecord(localHash, uploadedFile.version)
-                }
-                remoteFile != null && record != null -> {
-                    if (remoteFile.version == record.remoteVersion) {
-                        transport.delete(path)
-                        deletedRemote++
-                    } else {
-                        preserveConflict(path, downloadTemporary(transport, path))
-                        conflicts++
-                        transport.delete(path)
-                        deletedRemote++
-                    }
-                }
-                remoteFile != null -> {
-                    val destination = SyncPathPolicy.resolve(root, path)
-                    transport.download(path, destination)
-                    downloaded++
-                    updated[path] = WebDavSyncRecord(sha256(destination), remoteFile.version)
-                }
-            }
+        } finally {
+            state.save(identity, records)
         }
-        localFiles()
-            .filterKeys { it !in local && it !in updated }
-            .forEach { (path, file) ->
-                val uploadedFile = transport.upload(path, file)
-                uploaded++
-                updated[path] = WebDavSyncRecord(sha256(file), uploadedFile.version)
-            }
-        state.save(identity, updated)
         return WebDavSyncReport(
             transport.endpoint,
             uploaded,
             downloaded,
             deletedLocal,
             deletedRemote,
-            conflicts
+            conflicts,
+            deferred
         )
     }
 
+    private fun guardAgainstMassDeletion(
+        local: Map<String, File>,
+        remote: Map<String, RemoteFile>,
+        previous: Map<String, WebDavSyncRecord>
+    ) {
+        val tracked = previous.keys.count(::countsTowardsMassDeletion)
+        if (tracked == 0) return
+        var localDeletions = 0
+        var remoteDeletions = 0
+        previous.forEach { (path, record) ->
+            if (!countsTowardsMassDeletion(path)) return@forEach
+            val localFile = local[path]
+            val remoteFile = remote[path]
+            if (localFile != null && remoteFile == null && hash(path, localFile) == record.localHash) {
+                localDeletions++
+            }
+            if (localFile == null && remoteFile != null && remoteFile.version == record.remoteVersion) {
+                remoteDeletions++
+            }
+        }
+        if (isMassDeletion(localDeletions, tracked) || isMassDeletion(remoteDeletions, tracked)) {
+            throw SyncMassDeletionException(localDeletions, remoteDeletions, tracked)
+        }
+    }
+
+    private fun isMassDeletion(deletions: Int, tracked: Int): Boolean =
+        deletions >= MASS_DELETION_MIN_FILES && deletions * 2 >= tracked
+
+    /** Emptying the trash or removing folder markers is routine and must not trip the guard. */
+    private fun countsTowardsMassDeletion(path: String): Boolean =
+        !path.startsWith("$TRASH_DIRECTORY/") && path.substringAfterLast('/') != FOLDER_MARKER
+
+    private fun hash(path: String, file: File): String = hashes.getOrPut(path) { sha256(file) }
+
     private fun localFiles(): Map<String, File> = root.walkTopDown()
         .filter(File::isFile)
-        .filterNot { it.name.endsWith(".tmp") || it.name.endsWith(".sync.tmp") }
+        .filterNot { isTemporary(it.name) }
         .associateBy { it.relativeTo(root).invariantSeparatorsPath }
 
     private fun ensureFolderMarkers() {
@@ -224,10 +314,20 @@ class WebDavSyncEngine(
         }
     }
 
-    private companion object {
-        const val SYNC_STAGING = ".webdav-staging"
-        const val NOTE_SUFFIX = ".note"
-        const val NOTE_FILE = "note.md"
-        const val FOLDER_MARKER = ".mote-folder"
+    internal companion object {
+        private const val SYNC_STAGING = ".webdav-staging"
+        private const val NOTE_SUFFIX = ".note"
+        private const val NOTE_FILE = "note.md"
+        private const val FOLDER_MARKER = ".mote-folder"
+        private const val TRASH_DIRECTORY = ".trash"
+        private const val FLUSH_INTERVAL = 20
+        private const val MASS_DELETION_MIN_FILES = 5
+
+        /** AtomicFileWriter leaves `<name>.tmp-<random>.part` behind if the process dies mid-write. */
+        // Android's File.createTempFile uses a signed random int, so allow a leading '-'.
+        private val ATOMIC_WRITER_PART = Regex(".+\\.tmp--?\\d+\\.part")
+
+        fun isTemporary(name: String): Boolean =
+            name.endsWith(".tmp") || ATOMIC_WRITER_PART.matches(name)
     }
 }
