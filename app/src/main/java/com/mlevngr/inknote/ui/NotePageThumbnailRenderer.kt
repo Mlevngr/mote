@@ -1,7 +1,6 @@
 package com.mlevngr.inknote.ui
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
@@ -11,6 +10,7 @@ import android.text.StaticLayout
 import android.text.TextPaint
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.withClip
+import com.mlevngr.inknote.assets.AssetImageDecoder
 import com.mlevngr.inknote.assets.AssetPathPolicy
 import com.mlevngr.inknote.library.NoteLibrary
 import com.mlevngr.inknote.markdown.MarkdownAssetParser
@@ -254,19 +254,8 @@ class NotePageThumbnailRenderer(
         return (y + targetHeight + width * 0.025f).roundToInt().coerceAtMost(bottom)
     }
 
-    private fun decodeSampled(file: File, width: Int, height: Int): Bitmap? {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.absolutePath, bounds)
-        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-        var sample = 1
-        while (bounds.outWidth / sample > width * 2 || bounds.outHeight / sample > height * 2) {
-            sample *= 2
-        }
-        return BitmapFactory.decodeFile(
-            file.absolutePath,
-            BitmapFactory.Options().apply { inSampleSize = sample }
-        )
-    }
+    private fun decodeSampled(file: File, width: Int, height: Int): Bitmap? =
+        AssetImageDecoder.decode(file, width, height)
 
     private fun resolve(noteDirectory: File?, path: String): File? = noteDirectory
         ?.let { AssetPathPolicy.resolve(it, path) }

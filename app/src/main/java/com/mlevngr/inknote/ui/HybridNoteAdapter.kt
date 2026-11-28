@@ -3,7 +3,6 @@ package com.mlevngr.inknote.ui
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
@@ -11,6 +10,7 @@ import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
 import android.util.LruCache
+import com.mlevngr.inknote.assets.AssetImageDecoder
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.GestureDetector
@@ -59,6 +59,7 @@ class HybridNoteAdapter(
     private val onMergeWithPrevious: (Int, Int, Boolean) -> Boolean,
     private val onDeleteImage: (Int) -> Boolean,
     private val onAssetActions: (Int, File, String) -> Unit,
+    private val onOpenAsset: (File, String) -> Unit,
     private val onAddPdfPageNote: (Int, Int) -> Unit,
     private val onPasteAt: (Int?) -> Unit,
     private val onPasteAtBoundary: (Int) -> Unit,
@@ -471,6 +472,16 @@ class HybridNoteAdapter(
                         )
                         holder.text.setTextColor(ThemeColors.resolve(context, androidx.appcompat.R.attr.colorPrimary))
                         holder.text.text = "📎  ${preview.label}  •  ${formatSize(preview.file.length())}"
+                        holder.text.contentDescription =
+                            context.getString(R.string.open_inserted_file_named, preview.label)
+                        // Single tap opens the file; double tap still enters edit mode.
+                        holder.text.setOnTouchListener(
+                            if (editing) null
+                            else doubleTapListener(
+                                action = { onPreviewDoubleTap(row.lineIndex) },
+                                onSingleTap = { onOpenAsset(preview.file, preview.label) }
+                            )
+                        )
                     }
                     is PreviewRow.Error -> {
                         holder as TextHolder
@@ -519,7 +530,7 @@ class HybridNoteAdapter(
         holder.text.contentDescription = if (editing) null else hint
         holder.text.minHeight = dp(if (editing) 64 else 112)
         holder.text.setOnClickListener(null)
-        holder.text.setOnTouchListener(doubleTapListener(onAppendAtEnd))
+        holder.text.setOnTouchListener(doubleTapListener(action = onAppendAtEnd))
         holder.text.setOnLongClickListener {
             onPasteAt(null)
             true
@@ -531,9 +542,17 @@ class HybridNoteAdapter(
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun doubleTapListener(action: () -> Unit): View.OnTouchListener {
+    private fun doubleTapListener(
+        onSingleTap: (() -> Unit)? = null,
+        action: () -> Unit
+    ): View.OnTouchListener {
         val detector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(event: MotionEvent): Boolean = true
+
+            override fun onSingleTapConfirmed(event: MotionEvent): Boolean {
+                onSingleTap?.invoke() ?: return false
+                return true
+            }
 
             override fun onDoubleTap(event: MotionEvent): Boolean {
                 action()
@@ -817,15 +836,8 @@ class HybridNoteAdapter(
         }
     }
 
-    private fun decodeImage(file: File, targetWidth: Int): Bitmap {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.path, bounds)
-        var sample = 1
-        while (bounds.outWidth / sample > targetWidth * 2) sample *= 2
-        return requireNotNull(BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply {
-            inSampleSize = sample
-        })) { "Unsupported image" }
-    }
+    private fun decodeImage(file: File, targetWidth: Int): Bitmap =
+        requireNotNull(AssetImageDecoder.decode(file, targetWidth)) { "Unsupported image" }
 
     private fun formatSize(bytes: Long): String = when {
         bytes >= 1024 * 1024 -> "%.1f MB".format(bytes / (1024f * 1024f))

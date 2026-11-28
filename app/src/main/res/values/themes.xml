@@ -97,4 +97,12 @@
         <item name="inkNoteErrorText">#BA1A1A</item>
         <item name="inkNoteIconColor">#2E3338</item>
     </style>
+    <!-- Receives shares from other apps: only a picker dialog shows over the sending app. -->
+    <style name="Theme.InkNote.Share" parent="Theme.InkNote">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowAnimationStyle">@null</item>
+    </style>
 </resources>

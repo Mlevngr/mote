@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Note assets, shared read-only with apps the user picks to open or share them. -->
+    <files-path name="notes" path="notes/" />
+    <!-- Camera captures are written here first, then copied into the note. -->
+    <cache-path name="camera" path="camera/" />
+</paths>

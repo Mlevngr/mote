@@ -1,5 +1,9 @@
 package com.mlevngr.inknote
 
+import android.content.pm.PackageManager
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.core.content.FileProvider
+import androidx.core.content.IntentCompat
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -29,6 +33,7 @@ import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.mlevngr.inknote.assets.AssetIntents
 import com.mlevngr.inknote.assets.NoteWorkspace
 import com.mlevngr.inknote.appearance.AppearancePreferences
 import com.mlevngr.inknote.library.NoteLibrary
@@ -67,6 +72,9 @@ import com.mlevngr.mote.plugin.api.PluginResult
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 
 class EditorActivity : SkinnableActivity() {
@@ -120,13 +128,31 @@ class EditorActivity : SkinnableActivity() {
     private var hasStarted = false
     private var noteRemovedExternally = false
 
-    private val openAsset = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        uri?.let(::importAsset)
+    private val pickFiles =
+        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            importAssets(uris)
+        }
+    private val pickMedia =
+        registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_PICKED_MEDIA)) { uris ->
+            importAssets(uris)
+        }
+    private val takePicture = registerForActivityResult(ActivityResultContracts.TakePicture()) { saved ->
+        val capture = pendingCapture ?: return@registerForActivityResult
+        pendingCapture = null
+        if (saved && capture.length() > 0) {
+            importAssets(listOf(cameraUri(capture)), onFinished = { capture.delete() })
+        } else {
+            capture.delete()
+        }
     }
+
+    /** Camera output waiting to be copied into the note; survives process death for camera apps. */
+    private var pendingCapture: File? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         AppearancePreferences(this).applyTheme(this)
         super.onCreate(savedInstanceState)
+        pendingCapture = savedInstanceState?.getString(STATE_PENDING_CAPTURE)?.let(::File)
         setContentView(R.layout.activity_editor)
         SystemBarInsets.install(
             findViewById(R.id.app_root),
@@ -180,6 +206,7 @@ class EditorActivity : SkinnableActivity() {
             onMergeWithPrevious = ::mergeWithPrevious,
             onDeleteImage = ::deleteImageFromEditor,
             onAssetActions = ::showAssetActions,
+            onOpenAsset = ::openAsset,
             onAddPdfPageNote = ::addPdfPageNote,
             onPasteAt = ::showPasteAt,
             onPasteAtBoundary = ::showPasteAtBoundary,
@@ -277,9 +304,7 @@ class EditorActivity : SkinnableActivity() {
         redoButton = findViewById<AppCompatImageButton>(R.id.redo).also {
             it.setOnClickListener { redo() }
         }
-        findViewById<AppCompatImageButton>(R.id.insert_asset).setOnClickListener {
-            openAsset.launch(arrayOf("*/*"))
-        }
+        findViewById<AppCompatImageButton>(R.id.insert_asset).setOnClickListener(::showInsertMenu)
         setupMarkdownToolbar()
         updateModeButton()
         updateTitleInteraction()
@@ -291,6 +316,30 @@ class EditorActivity : SkinnableActivity() {
         refreshRows()
         pluginHost = MotePluginHost(this, ::onPluginsChanged)
         pluginHost.start()
+        if (savedInstanceState == null) receiveSharedContent()
+    }
+
+    /** Appends text and files passed from [ShareReceiverActivity] to the end of the note. */
+    private fun receiveSharedContent() {
+        val text = intent.getStringExtra(EXTRA_SHARED_TEXT)
+        val uris = IntentCompat.getParcelableArrayListExtra(intent, EXTRA_IMPORT_URIS, Uri::class.java)
+            .orEmpty().filterNotNull()
+        if (text != null) {
+            updateHistoryFocus()
+            val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
+            val last = if (document.markdown().isBlank()) {
+                document = MarkdownDocument.parse(normalized)
+                document.size - 1
+            } else {
+                var line = document.insertAfter(null, "")
+                normalized.split('\n').forEach { source -> line = document.insertAfter(null, source) }
+                line
+            }
+            recordHistory(MarkdownHistoryKind.Structural, last, 0)
+            refreshRows()
+            scheduleSave()
+        }
+        importAssets(uris, atEnd = true)
     }
 
     private fun onPluginsChanged(plugins: List<DiscoveredPlugin>) {
@@ -1254,23 +1303,97 @@ class EditorActivity : SkinnableActivity() {
         Toast.makeText(this, R.string.note_reloaded_externally, Toast.LENGTH_SHORT).show()
     }
 
-    private fun importAsset(uri: Uri) {
-        io.execute {
-            val result = runCatching {
-                synchronized(workspaceLock) { workspace.import(contentResolver, uri) }
+    private fun showInsertMenu(anchor: View) {
+        PopupMenu(this, anchor).apply {
+            menu.add(0, INSERT_MEDIA, 0, R.string.insert_from_gallery)
+            if (packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+                menu.add(0, INSERT_CAMERA, 1, R.string.insert_from_camera)
             }
+            menu.add(0, INSERT_FILES, 2, R.string.insert_from_files)
+            setOnMenuItemClickListener { item ->
+                when (item.itemId) {
+                    INSERT_MEDIA -> pickMedia.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                    )
+                    INSERT_CAMERA -> launchCamera()
+                    INSERT_FILES -> pickFiles.launch(arrayOf("*/*"))
+                }
+                true
+            }
+        }.show()
+    }
+
+    private fun launchCamera() {
+        val directory = File(cacheDir, CAMERA_DIRECTORY).apply { mkdirs() }
+        // Captures left by an earlier crash are never imported; do not let them pile up.
+        directory.listFiles().orEmpty().filter { it != pendingCapture }.forEach(File::delete)
+        val capture = File(directory, "capture-${UUID.randomUUID()}.jpg")
+        pendingCapture = capture
+        runCatching { takePicture.launch(cameraUri(capture)) }.onFailure {
+            pendingCapture = null
+            capture.delete()
+            Toast.makeText(this, R.string.camera_unavailable, Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun cameraUri(capture: File): Uri {
+        val stamp = SimpleDateFormat("yyyy-MM-dd HH.mm.ss", Locale.getDefault()).format(Date())
+        return FileProvider.getUriForFile(
+            this,
+            AssetIntents.authority(this),
+            capture,
+            getString(R.string.camera_photo_name, stamp)
+        )
+    }
+
+    /**
+     * Copies every file into the note, then inserts them in the picked order as one undo step.
+     * Files that fail are reported together instead of aborting the rest.
+     */
+    private fun importAssets(
+        uris: List<Uri>,
+        atEnd: Boolean = false,
+        onFinished: (() -> Unit)? = null
+    ) {
+        if (uris.isEmpty()) {
+            onFinished?.invoke()
+            return
+        }
+        if (uris.size > 1) {
+            Toast.makeText(this, getString(R.string.importing_files, uris.size), Toast.LENGTH_SHORT)
+                .show()
+        }
+        io.execute {
+            val results = uris.map { uri ->
+                runCatching { synchronized(workspaceLock) { workspace.import(contentResolver, uri) } }
+            }
+            onFinished?.invoke()
             main.post {
-                result.onSuccess { asset ->
-                    val inserted = document.insertAfter(activeLine, asset.markdown())
+                if (isFinishing || isDestroyed) return@post
+                // A blank new note starts with one empty line; put shared files above it.
+                var line = when {
+                    !atEnd -> activeLine
+                    document.markdown().isBlank() -> -1
+                    else -> null
+                }
+                var lastInserted: Int? = null
+                results.forEach { result ->
+                    result.onSuccess { asset ->
+                        line = document.insertAfter(line, asset.markdown())
+                        lastInserted = line
+                    }
+                }
+                lastInserted?.let { inserted ->
                     recordHistory(MarkdownHistoryKind.Structural, inserted, 0)
                     refreshRows()
                     scheduleSave()
-                }.onFailure {
-                    Toast.makeText(
-                        this,
-                        getString(R.string.import_failed, it.message ?: "unknown error"),
-                        Toast.LENGTH_LONG
-                    ).show()
+                }
+                val failures = results.mapNotNull { it.exceptionOrNull() }
+                if (failures.isNotEmpty()) {
+                    val reason = failures.first().message ?: getString(R.string.unknown_error)
+                    val message = if (failures.size == 1) getString(R.string.import_failed, reason)
+                    else getString(R.string.import_some_failed, failures.size, uris.size, reason)
+                    Toast.makeText(this, message, Toast.LENGTH_LONG).show()
                 }
             }
         }
@@ -1300,6 +1423,8 @@ class EditorActivity : SkinnableActivity() {
 
     private fun showAssetActions(lineIndex: Int, file: File, label: String) {
         val actions = arrayOf(
+            getString(R.string.open_inserted_file),
+            getString(R.string.share_inserted_file),
             getString(R.string.cut_inserted_file),
             getString(R.string.copy_inserted_file),
             getString(R.string.remove_inserted_file)
@@ -1308,12 +1433,25 @@ class EditorActivity : SkinnableActivity() {
             .setTitle(label.ifBlank { file.name })
             .setItems(actions) { _, which ->
                 when (which) {
-                    0 -> stageAssetTransfer(lineIndex, file, label, cut = true)
-                    1 -> stageAssetTransfer(lineIndex, file, label, cut = false)
-                    2 -> confirmDeleteAsset(lineIndex, file)
+                    0 -> openAsset(file, label)
+                    1 -> runCatching { AssetIntents.share(this, file, label.ifBlank { file.name }) }
+                        .onFailure { showAssetIntentFailure() }
+                    2 -> stageAssetTransfer(lineIndex, file, label, cut = true)
+                    3 -> stageAssetTransfer(lineIndex, file, label, cut = false)
+                    4 -> confirmDeleteAsset(lineIndex, file)
                 }
             }
             .show()
+    }
+
+    private fun openAsset(file: File, label: String) {
+        val opened = runCatching { AssetIntents.open(this, file, label.ifBlank { file.name }) }
+            .getOrDefault(false)
+        if (!opened) showAssetIntentFailure()
+    }
+
+    private fun showAssetIntentFailure() {
+        Toast.makeText(this, R.string.open_inserted_file_unavailable, Toast.LENGTH_LONG).show()
     }
 
     private fun stageAssetTransfer(lineIndex: Int, file: File, label: String, cut: Boolean) {
@@ -1534,6 +1672,11 @@ class EditorActivity : SkinnableActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        pendingCapture?.let { outState.putString(STATE_PENDING_CAPTURE, it.path) }
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onDestroy() {
         saveTask?.let(main::removeCallbacks)
         deleteRefreshTask?.let(main::removeCallbacks)
@@ -1560,6 +1703,14 @@ class EditorActivity : SkinnableActivity() {
         private const val PREVIEW_SCALE_DEBOUNCE_MS = 100L
         private const val EXTRA_FOLDER_NAMES = "folder_names"
         private const val EXTRA_NOTE_NAME = "note_name"
+        const val EXTRA_IMPORT_URIS = "com.mlevngr.inknote.extra.IMPORT_URIS"
+        const val EXTRA_SHARED_TEXT = "com.mlevngr.inknote.extra.SHARED_TEXT"
+        private const val STATE_PENDING_CAPTURE = "pending_capture"
+        private const val CAMERA_DIRECTORY = "camera"
+        private const val MAX_PICKED_MEDIA = 50
+        private const val INSERT_MEDIA = 1
+        private const val INSERT_CAMERA = 2
+        private const val INSERT_FILES = 3
         fun intent(
             context: android.content.Context,
             folderLocation: FolderLocation,

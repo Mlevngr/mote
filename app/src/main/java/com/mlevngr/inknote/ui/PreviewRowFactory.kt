@@ -23,16 +23,15 @@ class PreviewRowFactory(private val workspace: NoteWorkspace) {
                     listOf(PreviewRow.Error("Missing PDF: ${block.relativePath}"))
                 } else {
                     runCatching {
-                        PdfDocumentSource(file).use { source ->
-                            List(source.pageCount) { page ->
-                                PreviewRow.PdfPage(
-                                    file = file,
-                                    label = block.label.ifBlank { file.name },
-                                    pageIndex = page,
-                                    pageCount = source.pageCount,
-                                    instanceKey = block.instanceId?.let { "pdf:$it" }
-                                )
-                            }
+                        val pageCount = PdfPageCountCache.pageCount(file) { PdfDocumentSource(file).use { it.pageCount } }
+                        List(pageCount) { page ->
+                            PreviewRow.PdfPage(
+                                file = file,
+                                label = block.label.ifBlank { file.name },
+                                pageIndex = page,
+                                pageCount = pageCount,
+                                instanceKey = block.instanceId?.let { "pdf:$it" }
+                            )
                         }
                     }.getOrElse {
                         listOf(PreviewRow.Error("Cannot preview PDF: ${block.label}"))
@@ -49,4 +48,27 @@ class PreviewRowFactory(private val workspace: NoteWorkspace) {
             }
         }
     }
+}
+
+/**
+ * Rows are rebuilt on every structural edit; opening each PdfRenderer just to count pages made
+ * editing notes with several PDFs sluggish. Keyed by path, size and modification time so a
+ * replaced file is counted again.
+ */
+internal object PdfPageCountCache {
+    private const val MAX_ENTRIES = 64
+    private val counts = object : LinkedHashMap<String, Int>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Int>): Boolean =
+            size > MAX_ENTRIES
+    }
+
+    fun pageCount(file: java.io.File, count: () -> Int): Int {
+        val key = "${file.path}:${file.length()}:${file.lastModified()}"
+        synchronized(counts) { counts[key] }?.let { return it }
+        val value = count()
+        synchronized(counts) { counts[key] = value }
+        return value
+    }
+
+    internal fun clear() = synchronized(counts) { counts.clear() }
 }
