@@ -1,5 +1,16 @@
 package com.mlevngr.inknote
 
+import android.graphics.Typeface
+import android.text.SpannableStringBuilder
+import android.text.style.BackgroundColorSpan
+import android.text.style.ForegroundColorSpan
+import android.text.style.StrikethroughSpan
+import android.text.style.StyleSpan
+import androidx.core.text.inSpans
+import com.mlevngr.inknote.plugins.LineDiff
+import com.mlevngr.inknote.plugins.PluginSelection
+import com.mlevngr.inknote.plugins.PluginSelectionRange
+import com.mlevngr.mote.plugin.api.PluginSelectionMode
 import android.content.pm.PackageManager
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.core.content.FileProvider
@@ -355,36 +366,76 @@ class EditorActivity : SkinnableActivity() {
         pluginButton.visibility = if (plugins.isEmpty()) View.GONE else View.VISIBLE
     }
 
+    /** Text selected in the line being edited, captured before plugin dialogs take focus. */
+    private data class PendingPluginSelection(val range: PluginSelectionRange, val markdown: String)
+
+    private fun currentPluginSelection(): PendingPluginSelection? {
+        if (mode != EditorMode.Edit) return null
+        val line = activeLine ?: return null
+        val state = noteAdapter.activeEditState(line) ?: return null
+        val lines = List(document.size) { document[it] }
+        val range = PluginSelection.inDocument(
+            lines,
+            line,
+            state.source,
+            state.selectionStart,
+            state.selectionEnd
+        ) ?: return null
+        return PendingPluginSelection(range, document.markdown())
+    }
+
     private fun showPluginPicker() {
         if (availablePlugins.isEmpty()) return
+        val selection = currentPluginSelection()
+        if (availablePlugins.size == 1) {
+            loadPluginActions(availablePlugins.single(), selection)
+            return
+        }
         MaterialAlertDialogBuilder(this)
             .setTitle(R.string.plugins)
             .setItems(availablePlugins.map(DiscoveredPlugin::label).toTypedArray()) { _, index ->
-                loadPluginActions(availablePlugins[index])
+                loadPluginActions(availablePlugins[index], selection)
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
     }
 
-    private fun loadPluginActions(plugin: DiscoveredPlugin) {
+    private fun loadPluginActions(plugin: DiscoveredPlugin, selection: PendingPluginSelection?) {
         pluginHost.loadDescriptor(
             plugin,
-            onLoaded = { descriptor -> showPluginActions(plugin, descriptor) },
+            onLoaded = { descriptor -> showPluginActions(plugin, descriptor, selection) },
             onError = { message -> showPluginError(message) }
         )
     }
 
-    private fun showPluginActions(plugin: DiscoveredPlugin, descriptor: PluginDescriptor) {
-        val labels = descriptor.actions.map(PluginAction::label).toMutableList()
+    private fun showPluginActions(
+        plugin: DiscoveredPlugin,
+        descriptor: PluginDescriptor,
+        selection: PendingPluginSelection?
+    ) {
+        // Selection-only actions are listed first while text is selected, and hidden otherwise.
+        val actions = descriptor.actions
+            .filter { selection != null || it.selectionMode != PluginSelectionMode.REQUIRED }
+            .sortedBy { if (selection != null && it.selectionMode != PluginSelectionMode.NONE) 0 else 1 }
+        val labels = actions.map { action ->
+            if (selection != null && action.selectionMode != PluginSelectionMode.NONE) {
+                getString(R.string.plugin_action_on_selection, action.label)
+            } else action.label
+        }.toMutableList()
         val hasSettings = !descriptor.settingsActivity.isNullOrBlank()
         if (hasSettings) labels += getString(R.string.plugin_settings)
+        val title = if (selection == null) descriptor.label else getString(
+            R.string.plugin_title_with_selection,
+            descriptor.label,
+            selection.range.end - selection.range.start
+        )
         MaterialAlertDialogBuilder(this)
-            .setTitle(descriptor.label)
+            .setTitle(title)
             .setItems(labels.toTypedArray()) { _, index ->
-                if (hasSettings && index == descriptor.actions.size) {
+                if (hasSettings && index == actions.size) {
                     openPluginSettings(plugin, descriptor)
                 } else {
-                    authorizePluginAction(plugin, descriptor, descriptor.actions[index])
+                    authorizePluginAction(plugin, descriptor, actions[index], selection)
                 }
             }
             .setNegativeButton(android.R.string.cancel, null)
@@ -394,11 +445,12 @@ class EditorActivity : SkinnableActivity() {
     private fun authorizePluginAction(
         plugin: DiscoveredPlugin,
         descriptor: PluginDescriptor,
-        action: PluginAction
+        action: PluginAction,
+        selection: PendingPluginSelection?
     ) {
         val approvals = PluginApprovalStore(this)
         if (approvals.isApproved(plugin.packageName, descriptor)) {
-            executePluginAction(plugin, descriptor, action)
+            executePluginAction(plugin, descriptor, action, selection)
             return
         }
         val permissionText = descriptor.capabilities
@@ -409,7 +461,7 @@ class EditorActivity : SkinnableActivity() {
             .setMessage("${descriptor.label}\n\n$permissionText")
             .setPositiveButton(R.string.plugin_allow) { _, _ ->
                 approvals.approve(plugin.packageName, descriptor)
-                executePluginAction(plugin, descriptor, action)
+                executePluginAction(plugin, descriptor, action, selection)
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
@@ -418,9 +470,21 @@ class EditorActivity : SkinnableActivity() {
     private fun executePluginAction(
         plugin: DiscoveredPlugin,
         descriptor: PluginDescriptor,
-        action: PluginAction
+        action: PluginAction,
+        selection: PendingPluginSelection?
     ) {
         val markdown = document.markdown()
+        val range = selection
+            ?.takeIf { action.selectionMode != PluginSelectionMode.NONE }
+            ?.let { pending ->
+                // The offsets only make sense for the exact text they were measured on.
+                if (pending.markdown != markdown) {
+                    Toast.makeText(this, R.string.plugin_selection_changed, Toast.LENGTH_LONG).show()
+                    return
+                }
+                pending.range
+            }
+        if (action.selectionMode == PluginSelectionMode.REQUIRED && range == null) return
         val requestId = UUID.randomUUID().toString()
         val revision = PluginDocumentGuard.revision(markdown)
         val request = PluginRequest(
@@ -429,7 +493,9 @@ class EditorActivity : SkinnableActivity() {
             actionId = action.id,
             baseRevision = revision,
             noteTitle = noteName,
-            markdown = markdown
+            markdown = markdown,
+            selectionStart = range?.start ?: -1,
+            selectionEnd = range?.end ?: -1
         )
         pluginResultGate.start(requestId, descriptor.pluginId, revision)
         activePluginRequestId = requestId
@@ -495,19 +561,16 @@ class EditorActivity : SkinnableActivity() {
         original: String,
         result: PluginResult
     ) {
+        val diff = LineDiff.diff(original, result.markdown)
         val content = TextView(this).apply {
             setPadding(dp(20), dp(12), dp(20), dp(12))
             setTextColor(com.mlevngr.inknote.appearance.ThemeColors.resolve(
                 this@EditorActivity,
                 R.attr.inkNoteTextPrimary
             ))
-            textSize = 15f
+            textSize = 14f
             setTextIsSelectable(true)
-            text = buildString {
-                if (result.summary.isNotBlank()) appendLine(result.summary).appendLine()
-                append(result.markdown.take(30_000))
-                if (result.markdown.length > 30_000) append("\n\n…")
-            }
+            text = pluginDiffText(result.summary, diff)
         }
         MaterialAlertDialogBuilder(this)
             .setTitle(R.string.plugin_preview)
@@ -528,6 +591,48 @@ class EditorActivity : SkinnableActivity() {
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
+    }
+
+    /** Changed lines with two lines of context; unchanged stretches are folded. */
+    private fun pluginDiffText(summary: String, diff: List<LineDiff.Line>): CharSequence {
+        val secondary = com.mlevngr.inknote.appearance.ThemeColors.resolve(this, R.attr.inkNoteTextSecondary)
+        val builder = SpannableStringBuilder()
+        if (summary.isNotBlank()) builder.append(summary).append("\n")
+        val added = diff.count { it.kind == LineDiff.Kind.Added }
+        val removed = diff.count { it.kind == LineDiff.Kind.Removed }
+        builder.inSpans(ForegroundColorSpan(secondary)) {
+            append(getString(R.string.plugin_diff_stats, added, removed)).append("\n\n")
+        }
+        for (item in LineDiff.preview(diff)) {
+            if (builder.length > MAX_PREVIEW_CHARS) {
+                builder.append("…")
+                break
+            }
+            when (item) {
+                is LineDiff.PreviewItem.Folded -> builder.inSpans(
+                    ForegroundColorSpan(secondary),
+                    StyleSpan(Typeface.ITALIC)
+                ) { append(getString(R.string.plugin_diff_folded, item.count)).append("\n") }
+                is LineDiff.PreviewItem.Change -> {
+                    val line = item.line
+                    val text = line.text.ifEmpty { " " }
+                    when (line.kind) {
+                        LineDiff.Kind.Same -> builder.inSpans(ForegroundColorSpan(secondary)) {
+                            append("   ").append(text)
+                        }
+                        LineDiff.Kind.Removed -> builder.inSpans(
+                            BackgroundColorSpan(DIFF_REMOVED_BACKGROUND),
+                            StrikethroughSpan()
+                        ) { append(" − ").append(text) }
+                        LineDiff.Kind.Added -> builder.inSpans(BackgroundColorSpan(DIFF_ADDED_BACKGROUND)) {
+                            append(" + ").append(text)
+                        }
+                    }
+                    builder.append("\n")
+                }
+            }
+        }
+        return builder
     }
 
     private fun applyPluginResult(markdown: String) {
@@ -1703,6 +1808,10 @@ class EditorActivity : SkinnableActivity() {
         private const val PREVIEW_SCALE_DEBOUNCE_MS = 100L
         private const val EXTRA_FOLDER_NAMES = "folder_names"
         private const val EXTRA_NOTE_NAME = "note_name"
+        private const val MAX_PREVIEW_CHARS = 30_000
+        // Translucent so the same tint reads on light and dark themes.
+        private const val DIFF_ADDED_BACKGROUND = 0x4D3FB950
+        private const val DIFF_REMOVED_BACKGROUND = 0x4DF85149
         const val EXTRA_IMPORT_URIS = "com.mlevngr.inknote.extra.IMPORT_URIS"
         const val EXTRA_SHARED_TEXT = "com.mlevngr.inknote.extra.SHARED_TEXT"
         private const val STATE_PENDING_CAPTURE = "pending_capture"

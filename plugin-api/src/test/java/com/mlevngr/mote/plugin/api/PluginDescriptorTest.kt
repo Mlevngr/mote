@@ -1,5 +1,6 @@
 package com.mlevngr.mote.plugin.api
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
@@ -25,6 +26,34 @@ class PluginDescriptorTest {
                 .approvalKey("pkg")
         )
     }
+
+    @Test
+    fun `selection helpers replace only the selected range`() {
+        val request = request("Hello brave world", 6, 11)
+
+        assertTrue(request.hasSelection)
+        assertEquals("brave", request.selectedText)
+        assertEquals("Hello new world", request.replaceSelection("new"))
+    }
+
+    @Test
+    fun `out of range or empty selections are ignored`() {
+        assertFalse(request("abc", -1, -1).hasSelection)
+        assertFalse(request("abc", 2, 2).hasSelection)
+        assertFalse(request("abc", 1, 9).hasSelection)
+        assertEquals("", request("abc", 1, 9).selectedText)
+    }
+
+    private fun request(markdown: String, start: Int, end: Int) = PluginRequest(
+        sessionId = "s",
+        requestId = "r",
+        actionId = "a",
+        baseRevision = "rev",
+        noteTitle = "Note",
+        markdown = markdown,
+        selectionStart = start,
+        selectionEnd = end
+    )
 
     private fun descriptor(
         apiVersion: Int = 1,

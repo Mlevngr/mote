@@ -2,7 +2,6 @@ package com.mlevngr.mote.plugin.ai
 
 import com.mlevngr.mote.plugin.api.IMotePluginCallback
 import com.mlevngr.mote.plugin.api.MotePluginService
-import com.mlevngr.mote.plugin.api.PluginAction
 import com.mlevngr.mote.plugin.api.PluginBundles
 import com.mlevngr.mote.plugin.api.PluginCapability
 import com.mlevngr.mote.plugin.api.PluginContract
@@ -10,6 +9,7 @@ import com.mlevngr.mote.plugin.api.PluginDescriptor
 import com.mlevngr.mote.plugin.api.PluginError
 import com.mlevngr.mote.plugin.api.PluginRequest
 import com.mlevngr.mote.plugin.api.PluginResult
+import com.mlevngr.mote.plugin.api.hasSelection
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -31,7 +31,8 @@ class AiOrganizerService : MotePluginService() {
         .writeTimeout(20, TimeUnit.SECONDS)
         .build()
 
-    override val pluginDescriptor = PluginDescriptor(
+    // Rebuilt on every descriptor request so saved custom instructions show up immediately.
+    override val pluginDescriptor: PluginDescriptor get() = PluginDescriptor(
         apiVersion = PluginContract.API_VERSION,
         pluginId = "mote.ai.organizer",
         label = "Mote AI Organizer",
@@ -42,11 +43,7 @@ class AiOrganizerService : MotePluginService() {
             PluginCapability.MODIFY_STRUCTURE,
             PluginCapability.NETWORK_ACCESS
         ),
-        actions = listOf(
-            PluginAction("organize", "AI 整理整篇笔记", "建立多级标题、重点格式和列表结构"),
-            PluginAction("summary", "生成摘要并整理", "在保留正文的同时添加摘要和结构"),
-            PluginAction("tasks", "提取任务与行动项", "把可执行事项整理成 Markdown 任务列表")
-        ),
+        actions = AiTextProtocol.actions(AiPluginSettings(this).load().customInstructions),
         settingsActivity = AiSettingsActivity::class.java.name
     )
 
@@ -67,12 +64,22 @@ class AiOrganizerService : MotePluginService() {
                     )
                     return@execute
                 }
+                val plan = AiTextProtocol.plan(request, configuration.customInstructions)
+                if (plan == null) {
+                    sendError(
+                        callback,
+                        request,
+                        PluginContract.ERROR_INVALID_REQUEST,
+                        "该操作需要先选中文字，或自定义指令已被删除。"
+                    )
+                    return@execute
+                }
                 var lastError = "AI 服务不可用"
                 for (endpoint in configuration.endpoints) {
                     if (Thread.currentThread().isInterrupted || request.requestId in cancelled) {
                         return@execute
                     }
-                    val result = runCatching { callAi(endpoint, configuration, request) }
+                    val result = runCatching { plan.buildResult(callAi(endpoint, configuration, request, plan)) }
                     result.onSuccess { markdown ->
                         if (request.requestId in cancelled) return@execute
                         callback.onResult(
@@ -82,7 +89,7 @@ class AiOrganizerService : MotePluginService() {
                                     request.requestId,
                                     request.baseRevision,
                                     markdown,
-                                    resultSummary(request.actionId)
+                                    resultSummary(request, configuration.customInstructions)
                                 )
                             )
                         )
@@ -102,7 +109,8 @@ class AiOrganizerService : MotePluginService() {
     private fun callAi(
         endpoint: String,
         configuration: AiPluginConfiguration,
-        pluginRequest: PluginRequest
+        pluginRequest: PluginRequest,
+        plan: AiPromptPlan
     ): String {
         val body = JSONObject()
             .put("model", configuration.model)
@@ -110,8 +118,8 @@ class AiOrganizerService : MotePluginService() {
             .put(
                 "messages",
                 JSONArray()
-                    .put(JSONObject().put("role", "system").put("content", systemPrompt(pluginRequest.actionId)))
-                    .put(JSONObject().put("role", "user").put("content", userPrompt(pluginRequest)))
+                    .put(JSONObject().put("role", "system").put("content", plan.system))
+                    .put(JSONObject().put("role", "user").put("content", plan.user))
             )
             .toString()
             .toRequestBody(JSON_MEDIA_TYPE)
@@ -163,28 +171,21 @@ class AiOrganizerService : MotePluginService() {
         )
     }
 
-    private fun systemPrompt(actionId: String): String = """
-        You are a Markdown document editor embedded in Mote. Return only the complete revised
-        Markdown document, without code fences or explanations. Preserve every line containing
-        "assets/" and every line beginning with "<!-- mote:" exactly and in the same order.
-        Never invent attachment paths. Keep the user's language. Use concise hierarchical headings,
-        bold for key terms, italic only for emphasis, bullet lists for parallel points, numbered lists
-        for sequences, and task lists for actionable work. Do not discard factual content.
-        Requested operation: $actionId.
-    """.trimIndent()
-
-    private fun userPrompt(request: PluginRequest): String = buildString {
-        appendLine("Note title: ${request.noteTitle}")
-        appendLine("Operation: ${request.actionId}")
-        appendLine("--- DOCUMENT START ---")
-        appendLine(request.markdown)
-        append("--- DOCUMENT END ---")
-    }
-
-    private fun resultSummary(actionId: String): String = when (actionId) {
-        "summary" -> "AI 已生成摘要并重新组织文档结构。"
-        "tasks" -> "AI 已提取任务和行动项。"
-        else -> "AI 已整理标题层级、重点和列表结构。"
+    private fun resultSummary(request: PluginRequest, custom: List<CustomInstruction>): String {
+        custom.firstOrNull { it.actionId == request.actionId }?.let {
+            return if (request.hasSelection) "AI 已按“${it.name}”修改选中文字。"
+            else "AI 已按“${it.name}”处理整篇笔记。"
+        }
+        return when (request.actionId) {
+            "summary" -> "AI 已生成摘要并重新组织文档结构。"
+            "tasks" -> "AI 已提取任务和行动项。"
+            "polish" -> "AI 已润色选中文字。"
+            "concise" -> "AI 已精简选中文字。"
+            "translate" -> "AI 已翻译选中文字。"
+            "to_list" -> "AI 已把选中文字整理成列表。"
+            "continue" -> "AI 已在选中文字后续写。"
+            else -> "AI 已整理标题层级、重点和列表结构。"
+        }
     }
 
     private companion object {

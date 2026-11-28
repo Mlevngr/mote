@@ -29,6 +29,8 @@ class AiSettingsActivity : AppCompatActivity() {
         external.setText(configuration.externalEndpoint)
         model.setText(configuration.model)
         apiKey.setText(configuration.apiKey)
+        val custom = findViewById<TextInputEditText>(R.id.custom_instructions)
+        custom.setText(configuration.customInstructionText)
         findViewById<MaterialToolbar>(R.id.toolbar).setNavigationOnClickListener { finish() }
         findViewById<android.view.View>(R.id.save).setOnClickListener {
             settings.save(
@@ -36,10 +38,12 @@ class AiSettingsActivity : AppCompatActivity() {
                     internal.text?.toString().orEmpty(),
                     external.text?.toString().orEmpty(),
                     model.text?.toString().orEmpty(),
-                    apiKey.text?.toString().orEmpty()
+                    apiKey.text?.toString().orEmpty(),
+                    custom.text?.toString().orEmpty()
                 )
             )
-            Toast.makeText(this, R.string.saved, Toast.LENGTH_SHORT).show()
+            val count = AiTextProtocol.parseCustomInstructions(custom.text?.toString().orEmpty()).size
+            Toast.makeText(this, getString(R.string.saved_with_custom, count), Toast.LENGTH_SHORT).show()
         }
     }
 }

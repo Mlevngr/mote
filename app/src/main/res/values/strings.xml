@@ -53,6 +53,11 @@
     <string name="switch_to_edit_mode">切换到编辑模式</string>
     <string name="switch_to_read_mode">切换到阅读模式</string>
     <string name="insert_asset">插入文件</string>
+    <string name="plugin_action_on_selection">%1$s（选中文字）</string>
+    <string name="plugin_title_with_selection">%1$s · 已选中 %2$d 字</string>
+    <string name="plugin_selection_changed">选中的文字已变化，请重新选择后再试</string>
+    <string name="plugin_diff_stats">新增 %1$d 行 · 删除 %2$d 行</string>
+    <string name="plugin_diff_folded">   ⋯ 未改动 %1$d 行</string>
     <string name="share_to_mote">保存到 Mote</string>
     <string name="share_new_note">＋ 新建笔记</string>
     <string name="share_nothing">没有可以保存的内容</string>

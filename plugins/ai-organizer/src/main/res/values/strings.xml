@@ -8,5 +8,9 @@
     <string name="api_key">API Key（本机加密保存）</string>
     <string name="save">保存</string>
     <string name="saved">设置已保存</string>
+    <string name="saved_with_custom">设置已保存，共 %1$d 条自定义指令</string>
+    <string name="custom_instructions_title">自定义指令</string>
+    <string name="custom_instructions_help">每行一条，格式为“名称：指令”，最多 20 条，会出现在 Mote 的插件菜单里。选中文字时只处理选中的部分，否则处理整篇笔记。例如：\n会议纪要：整理成包含议题、结论和待办的会议纪要\n英文邮件：改写成礼貌、简洁的英文邮件</string>
+    <string name="custom_instructions_hint">名称：指令</string>
     <string name="endpoint_help">兼容 OpenAI Chat Completions API。将优先尝试内网地址，失败后使用外网地址；地址可填写服务根地址或完整的 /v1/chat/completions 地址。</string>
 </resources>

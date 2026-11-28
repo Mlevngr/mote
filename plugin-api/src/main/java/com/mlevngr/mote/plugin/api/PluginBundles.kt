@@ -98,13 +98,18 @@ object PluginBundles {
         putString(PluginContract.KEY_ACTION_ID, value.id)
         putString(PluginContract.KEY_LABEL, value.label)
         putString(PluginContract.KEY_DESCRIPTION, value.description)
+        putString(PluginContract.KEY_SELECTION_MODE, value.selectionMode.name)
     }
 
     private fun parseAction(bundle: Bundle): PluginAction? = runCatching {
         PluginAction(
             id = bundle.requireString(PluginContract.KEY_ACTION_ID),
             label = bundle.requireString(PluginContract.KEY_LABEL),
-            description = bundle.getString(PluginContract.KEY_DESCRIPTION).orEmpty()
+            description = bundle.getString(PluginContract.KEY_DESCRIPTION).orEmpty(),
+            // Plugins built before selection support omit the key and keep working on whole notes.
+            selectionMode = bundle.getString(PluginContract.KEY_SELECTION_MODE)
+                ?.let { runCatching { PluginSelectionMode.valueOf(it) }.getOrNull() }
+                ?: PluginSelectionMode.NONE
         )
     }.getOrNull()
 

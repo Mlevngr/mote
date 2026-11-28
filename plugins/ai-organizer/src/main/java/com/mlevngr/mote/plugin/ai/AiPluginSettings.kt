@@ -15,8 +15,13 @@ data class AiPluginConfiguration(
     val internalEndpoint: String,
     val externalEndpoint: String,
     val model: String,
-    val apiKey: String
+    val apiKey: String,
+    /** Raw `名称：指令` lines as typed in settings. */
+    val customInstructionText: String = ""
 ) {
+    val customInstructions: List<CustomInstruction>
+        get() = AiTextProtocol.parseCustomInstructions(customInstructionText)
+
     val endpoints: List<String> get() = listOf(internalEndpoint, externalEndpoint)
         .map(String::trim)
         .filter(String::isNotBlank)
@@ -33,7 +38,8 @@ class AiPluginSettings(context: Context) {
         apiKey = decrypt(
             preferences.getString(KEY_API_KEY, null),
             preferences.getString(KEY_API_IV, null)
-        )
+        ),
+        customInstructionText = preferences.getString(KEY_CUSTOM, "").orEmpty()
     )
 
     fun save(configuration: AiPluginConfiguration) {
@@ -44,6 +50,7 @@ class AiPluginSettings(context: Context) {
             putString(KEY_MODEL, configuration.model.trim())
             putString(KEY_API_KEY, encrypted?.first)
             putString(KEY_API_IV, encrypted?.second)
+            putString(KEY_CUSTOM, configuration.customInstructionText.trim())
         }
     }
 
@@ -91,6 +98,7 @@ class AiPluginSettings(context: Context) {
         const val KEY_MODEL = "model"
         const val KEY_API_KEY = "api_key"
         const val KEY_API_IV = "api_iv"
+        const val KEY_CUSTOM = "custom_instructions"
         const val KEY_ALIAS = "mote_ai_plugin_key"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
     }

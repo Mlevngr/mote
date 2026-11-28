@@ -51,6 +51,16 @@ Host 只在以下条件全部满足时接受结果：
 5. 附件引用与 PDF 页间笔记结构标记未被篡改。
 6. 用户在 host-owned 预览中确认应用。
 
+## 选中文字
+
+每个 `PluginAction` 可声明 `selectionMode`：
+
+- `NONE`（默认）：处理整篇笔记，host 不发送选区。未声明该字段的旧插件按此处理。
+- `OPTIONAL`：编辑模式下有选中文字时发送选区，否则处理整篇。
+- `REQUIRED`：仅在选中文字时出现在菜单中。
+
+选区以 `selectionStart` / `selectionEnd` 表示在 `markdown` 中的字符偏移，目前限于正在编辑的那一行。结果仍须是完整候选 Markdown；插件可用 `request.selectedText` 读取选区，用 `request.replaceSelection(text)` 生成只替换选区的完整文档，host 的版本校验、附件保护和预览规则不变。预览以行级差异显示新增与删除的内容。
+
 ## 热插拔与线程
 
 Host 监听包安装、卸载和更新，刷新可用 action。每次执行都是短生命周期 Service 绑定，完成、错误、取消、超时或 Binder death 后立即解绑。

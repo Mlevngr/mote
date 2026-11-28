@@ -16,6 +16,7 @@ object PluginContract {
     const val KEY_ACTIONS = "actions"
     const val KEY_ACTION_ID = "action_id"
     const val KEY_SETTINGS_ACTIVITY = "settings_activity"
+    const val KEY_SELECTION_MODE = "selection_mode"
 
     const val KEY_SESSION_ID = "session_id"
     const val KEY_REQUEST_ID = "request_id"
@@ -48,10 +49,23 @@ enum class PluginCapability {
     SYNC_PROVIDER
 }
 
+/** How an action uses the text the user selected in the editor. */
+enum class PluginSelectionMode {
+    /** Works on the whole note; the host never sends a selection. */
+    NONE,
+
+    /** Works on the selection when there is one, otherwise on the whole note. */
+    OPTIONAL,
+
+    /** Only offered while text is selected. */
+    REQUIRED
+}
+
 data class PluginAction(
     val id: String,
     val label: String,
-    val description: String
+    val description: String,
+    val selectionMode: PluginSelectionMode = PluginSelectionMode.NONE
 )
 
 data class PluginDescriptor(
@@ -87,6 +101,22 @@ data class PluginRequest(
     val selectionStart: Int = -1,
     val selectionEnd: Int = -1
 )
+
+/** True when the host sent a non-empty, in-range selection of [PluginRequest.markdown]. */
+val PluginRequest.hasSelection: Boolean
+    get() = selectionStart in 0 until selectionEnd && selectionEnd <= markdown.length
+
+val PluginRequest.selectedText: String
+    get() = if (hasSelection) markdown.substring(selectionStart, selectionEnd) else ""
+
+/**
+ * The complete candidate document with only the selection replaced, which is what
+ * [PluginResult.markdown] must contain for selection actions.
+ */
+fun PluginRequest.replaceSelection(replacement: String): String {
+    require(hasSelection) { "Request has no selection" }
+    return markdown.substring(0, selectionStart) + replacement + markdown.substring(selectionEnd)
+}
 
 data class PluginResult(
     val sessionId: String,
