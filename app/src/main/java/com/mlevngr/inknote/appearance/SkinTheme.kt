@@ -7,6 +7,7 @@ import android.content.res.loader.ResourcesLoader
 import android.content.res.loader.ResourcesProvider
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import androidx.annotation.RequiresApi
 import androidx.appcompat.view.ContextThemeWrapper
 import com.mlevngr.inknote.R
 import java.io.File
@@ -40,18 +41,35 @@ object SkinTheme {
                 R.color.mote_skin_outline to palette.outline,
                 R.color.mote_skin_error to palette.error
             )
-            val file = File.createTempFile("skin-", ".arsc", base.cacheDir)
-            try {
-                file.writeBytes(SkinColorTable.create(
-                    base.packageName, colors, colors.keys.associateWith(base.resources::getResourceEntryName)
-                ))
-                ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
-                    val loader = ResourcesLoader()
-                    loader.addProvider(ResourcesProvider.loadFromTable(descriptor, null))
-                    wrapper.resources.addLoaders(loader)
-                }
-            } finally { file.delete() }
+            wrapper.resources.addLoaders(LoaderCache.loaderFor(base, palette.values, colors))
             wrapper
         }.getOrDefault(base)
+    }
+
+}
+
+/**
+ * A ResourcesLoader may be shared by several Resources objects, so every screen using the same
+ * palette reuses one compiled table instead of writing a temporary file on each start.
+ */
+@RequiresApi(30)
+private object LoaderCache {
+    private var cachedLoader: Pair<List<Int>, ResourcesLoader>? = null
+
+    @Synchronized
+    fun loaderFor(base: Context, key: List<Int>, colors: Map<Int, Int>): ResourcesLoader {
+        cachedLoader?.takeIf { it.first == key }?.let { return it.second }
+        val file = File.createTempFile("skin-", ".arsc", base.cacheDir)
+        try {
+            file.writeBytes(SkinColorTable.create(
+                base.packageName, colors, colors.keys.associateWith(base.resources::getResourceEntryName)
+            ))
+            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
+                val loader = ResourcesLoader()
+                loader.addProvider(ResourcesProvider.loadFromTable(descriptor, null))
+                cachedLoader = key to loader
+                return loader
+            }
+        } finally { file.delete() }
     }
 }

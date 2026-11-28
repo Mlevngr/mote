@@ -1,7 +1,8 @@
 package com.mlevngr.inknote
 
+import android.content.Intent
 import android.content.res.ColorStateList
-import android.graphics.drawable.GradientDrawable
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -9,55 +10,54 @@ import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.widget.GridLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.core.widget.doAfterTextChanged
 import com.google.android.material.appbar.MaterialToolbar
 import com.google.android.material.button.MaterialButton
+import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import com.google.android.material.textfield.TextInputEditText
-import com.google.android.material.textfield.TextInputLayout
+import com.mlevngr.inknote.appearance.AppTheme
 import com.mlevngr.inknote.appearance.AppearancePreferences
+import com.mlevngr.inknote.appearance.BuiltInThemeSkins
 import com.mlevngr.inknote.appearance.Skin
-import com.mlevngr.inknote.appearance.SkinColor
 import com.mlevngr.inknote.appearance.SkinJson
-import com.mlevngr.inknote.appearance.SkinPalette
+import com.mlevngr.inknote.appearance.SkinMiniPreview
 import com.mlevngr.inknote.appearance.SkinPreferences
+import com.mlevngr.inknote.appearance.SkinPresets
 import com.mlevngr.inknote.appearance.SkinnableActivity
 import com.mlevngr.inknote.appearance.ThemeColors
 import com.mlevngr.inknote.ui.SystemBarInsets
 import java.util.concurrent.Executors
 
+/**
+ * One place for every look: built-in themes, ready-made skins and the user's own skins, each
+ * shown as a live preview. Tapping a card applies it at once and the screen recolors itself.
+ */
 class SkinSettingsActivity : SkinnableActivity() {
     private val io = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
-    private lateinit var nameInput: TextInputEditText
-    private lateinit var colorFields: LinearLayout
-    private lateinit var preview: MaterialCardView
-    private lateinit var previewBody: TextView
-    private lateinit var lightButton: MaterialButton
-    private lateinit var darkButton: MaterialButton
-    private val previewHeadings = mutableListOf<TextView>()
-    private var light = mutableListOf<String>()
-    private var dark = mutableListOf<String>()
-    private var editDark = false
+    private lateinit var appearance: AppearancePreferences
+    private lateinit var skins: SkinPreferences
+    private lateinit var sections: LinearLayout
+    private var previewNight = false
     private var pendingExport: String? = null
 
     private val importSkin = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) io.execute {
             val result = runCatching {
-                requireNotNull(contentResolver.openInputStream(uri)) { "无法读取皮肤包" }.use(SkinJson::read)
+                val skin = requireNotNull(contentResolver.openInputStream(uri)) { "无法读取皮肤包" }.use(SkinJson::read)
+                skins.saveToLibrary(skin)
             }
             main.post {
                 if (isDestroyed || isFinishing) return@post
-                result.onSuccess { skin ->
-                    loadDraft(skin)
-                    showColorFields()
-                    toast(getString(R.string.skin_imported))
+                result.onSuccess { saved ->
+                    rebuild()
+                    toast(getString(R.string.skin_imported_to_library, saved.name))
                 }.onFailure(::showError)
             }
         }
@@ -80,232 +80,269 @@ class SkinSettingsActivity : SkinnableActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         AppearancePreferences(this).applyTheme(this)
         super.onCreate(savedInstanceState)
-        title = getString(R.string.skin_settings)
+        appearance = AppearancePreferences(this)
+        skins = SkinPreferences(this)
+        previewNight = savedInstanceState?.getBoolean(STATE_PREVIEW_NIGHT)
+            ?: (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES)
+        pendingExport = savedInstanceState?.getString(STATE_PENDING_EXPORT)
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(color(R.attr.inkNoteAppBackground))
         }
-        val toolbar = MaterialToolbar(this).apply {
-            setTitle(R.string.skin_settings)
+        root.addView(MaterialToolbar(this).apply {
+            setTitle(R.string.theme_and_skin)
             setTitleTextColor(color(R.attr.inkNoteTextPrimary))
             setBackgroundColor(color(R.attr.inkNoteToolbarBackground))
             setNavigationIcon(R.drawable.ic_arrow_back_24)
             setNavigationIconTint(color(R.attr.inkNoteIconColor))
             setNavigationContentDescription(R.string.back_to_library)
             setNavigationOnClickListener { finish() }
-        }
-        root.addView(toolbar, LinearLayout.LayoutParams(-1, 56.dp))
+        }, LinearLayout.LayoutParams(-1, 56.dp))
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(20.dp, 8.dp, 20.dp, 24.dp)
+            setPadding(16.dp, 4.dp, 16.dp, 24.dp)
         }
         root.addView(ScrollView(this).apply { addView(content) }, LinearLayout.LayoutParams(-1, 0, 1f))
         content.addView(TextView(this).apply {
-            setText(R.string.skin_explanation)
+            setText(R.string.theme_gallery_explanation)
             setTextColor(color(R.attr.inkNoteTextSecondary))
             textSize = 14f
-            setPadding(0, 0, 0, 12.dp)
         })
         if (Build.VERSION.SDK_INT < 30) content.addView(TextView(this).apply {
             setText(R.string.skin_legacy_notice)
             setTextColor(color(R.attr.inkNoteTextSecondary))
+            setPadding(0, 6.dp, 0, 0)
         })
-        val transfers = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        transfers.addView(button(R.string.skin_import) {
-            runCatching { importSkin.launch(arrayOf("*/*")) }.onFailure(::showError)
-        }, LinearLayout.LayoutParams(0, -2, 1f))
-        transfers.addView(button(R.string.skin_export) {
-            runCatching {
-                pendingExport = SkinJson.encode(draft())
-                exportSkin.launch("mote-skin.json")
-            }.onFailure { pendingExport = null; showError(it) }
-        }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = 8.dp })
-        content.addView(transfers)
-
-        nameInput = TextInputEditText(this).apply { setSingleLine(); background = null; id = View.generateViewId() }
-        content.addView(TextInputLayout(this).apply {
-            hint = getString(R.string.skin_name)
-            boxBackgroundMode = TextInputLayout.BOX_BACKGROUND_OUTLINE
-            addView(nameInput, LinearLayout.LayoutParams(-1, -2))
-        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 12.dp })
-        val mode = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        lightButton = button(R.string.skin_light) { editDark = false; showColorFields() }
-        darkButton = button(R.string.skin_dark) { editDark = true; showColorFields() }
-        mode.addView(lightButton, LinearLayout.LayoutParams(0, -2, 1f))
-        mode.addView(darkButton, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = 8.dp })
-        content.addView(mode)
-
-        preview = MaterialCardView(this).apply { radius = 16.dp.toFloat(); strokeWidth = 1.dp; cardElevation = 0f }
-        val previewContent = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(18.dp, 14.dp, 18.dp, 14.dp)
-        }
-        repeat(6) { index ->
-            TextView(this).apply {
-                text = getString(R.string.skin_heading_preview, index + 1)
-                textSize = 24f - index * 1.5f
-                setTypeface(typeface, android.graphics.Typeface.BOLD)
-                previewHeadings += this
-                previewContent.addView(this)
-            }
-        }
-        previewBody = TextView(this).apply { setText(R.string.skin_body_preview); textSize = 15f }
-        previewContent.addView(previewBody)
-        preview.addView(previewContent)
-        content.addView(preview, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 8.dp; bottomMargin = 16.dp })
-        colorFields = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        content.addView(colorFields)
-        content.addView(button(R.string.skin_apply) {
-            runCatching {
-                SkinPreferences(this).apply(draft())
-                toast(getString(R.string.skin_applied))
-                finish()
-            }.onFailure(::showError)
-        }, LinearLayout.LayoutParams(-1, -2))
-        content.addView(button(R.string.skin_disable) {
-            SkinPreferences(this).disable()
-            toast(getString(R.string.skin_disabled))
-            finish()
-        }, LinearLayout.LayoutParams(-1, -2))
-
-        loadDraft(SkinPreferences(this).saved())
-        if (savedInstanceState != null) {
-            nameInput.setText(savedInstanceState.getString("name", nameInput.text.toString()))
-            savedInstanceState.getStringArrayList("light")?.takeIf { it.size == 13 }?.let { light = it.toMutableList() }
-            savedInstanceState.getStringArrayList("dark")?.takeIf { it.size == 13 }?.let { dark = it.toMutableList() }
-            editDark = savedInstanceState.getBoolean("edit_dark")
-            pendingExport = savedInstanceState.getString("pending_export")
-        }
-        showColorFields()
+        content.addView(previewModeToggle(), LinearLayout.LayoutParams(-1, -2).apply { topMargin = 12.dp })
+        sections = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        content.addView(sections)
         setContentView(root)
         SystemBarInsets.install(root)
     }
 
-    private fun loadDraft(skin: Skin) {
-        nameInput.setText(skin.name)
-        light = skin.light.values.map(SkinColor::hex).toMutableList()
-        dark = skin.dark.values.map(SkinColor::hex).toMutableList()
+    override fun onResume() {
+        super.onResume()
+        // The editor may have saved or applied a skin while this screen was in the background.
+        if (::sections.isInitialized) rebuild()
     }
 
-    private fun draft(): Skin = Skin(nameInput.text.toString().trim(), SkinPalette.fromHex(light), SkinPalette.fromHex(dark))
-
-    private fun showColorFields() {
-        val values = if (editDark) dark else light
-        val accent = color(androidx.appcompat.R.attr.colorPrimary)
-        listOf(lightButton to !editDark, darkButton to editDark).forEach { (button, selected) ->
-            button.backgroundTintList = ColorStateList.valueOf(if (selected) accent else color(R.attr.inkNoteCardBackground))
-            button.setTextColor(if (selected) SkinColor.onColor(accent) else color(R.attr.inkNoteTextPrimary))
-            button.strokeWidth = 1.dp
-            button.strokeColor = ColorStateList.valueOf(color(R.attr.inkNoteEditorBorder))
+    private fun previewModeToggle(): View = MaterialButtonToggleGroup(this).apply {
+        isSingleSelection = true
+        isSelectionRequired = true
+        val light = MaterialButton(this@SkinSettingsActivity, null,
+            com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+            id = View.generateViewId(); setText(R.string.skin_preview_light)
         }
-        val labels = listOf(R.string.skin_background, R.string.skin_surface, R.string.skin_text,
-            R.string.skin_secondary, R.string.skin_accent, R.string.skin_outline, R.string.skin_error)
-        colorFields.removeAllViews()
-        colorFields.addView(TextView(this).apply {
-            text = getString(if (editDark) R.string.skin_editing_dark else R.string.skin_editing_light)
+        val dark = MaterialButton(this@SkinSettingsActivity, null,
+            com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+            id = View.generateViewId(); setText(R.string.skin_preview_dark)
+        }
+        addView(light, LinearLayout.LayoutParams(0, -2, 1f))
+        addView(dark, LinearLayout.LayoutParams(0, -2, 1f))
+        check(if (previewNight) dark.id else light.id)
+        addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            previewNight = checkedId == dark.id
+            rebuild()
+        }
+    }
+
+    private sealed interface Entry {
+        val skin: Skin
+        data class BuiltIn(val theme: AppTheme, override val skin: Skin) : Entry
+        data class Preset(override val skin: Skin) : Entry
+        data class Mine(override val skin: Skin) : Entry
+    }
+
+    private fun rebuild() {
+        sections.removeAllViews()
+        val active = skins.active()
+        val builtIns = AppTheme.entries.map { Entry.BuiltIn(it, BuiltInThemeSkins.skin(this, it, themeName(it))) }
+        section(R.string.theme_section_builtin, builtIns, active)
+        section(R.string.theme_section_presets, SkinPresets.all.map(Entry::Preset), active)
+        val mine = skins.library().map(Entry::Mine)
+        section(R.string.theme_section_mine, mine, active, withCreate = true)
+        sections.addView(MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+            setText(R.string.skin_import)
+            setOnClickListener { runCatching { importSkin.launch(arrayOf("*/*")) }.onFailure(::showError) }
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 8.dp })
+    }
+
+    private fun isActive(entry: Entry, active: Skin?): Boolean = when (entry) {
+        is Entry.BuiltIn -> active == null && appearance.theme == entry.theme
+        else -> active != null && active == entry.skin
+    }
+
+    private fun section(title: Int, entries: List<Entry>, active: Skin?, withCreate: Boolean = false) {
+        sections.addView(TextView(this).apply {
+            setText(title)
+            textSize = 16f
             setTextColor(color(R.attr.inkNoteTextPrimary))
-            textSize = 18f
-        })
-        values.indices.forEach { index ->
-            val input = TextInputEditText(this).apply {
-                setSingleLine()
-                background = null
-                setText(values[index])
-                inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            }
-            val field = TextInputLayout(this).apply {
-                hint = if (index < labels.size) getString(labels[index]) else getString(R.string.skin_heading_label, index - 6)
-                boxBackgroundMode = TextInputLayout.BOX_BACKGROUND_OUTLINE
-                endIconMode = TextInputLayout.END_ICON_CUSTOM
-                setEndIconDrawable(R.drawable.ic_palette_24)
-                setEndIconContentDescription(R.string.skin_pick_color)
-                setEndIconTintList(ColorStateList.valueOf(color(R.attr.inkNoteIconColor)))
-                setEndIconOnClickListener { chooseColor(input) }
-                addView(input, LinearLayout.LayoutParams(-1, -2))
-            }
-            input.doAfterTextChanged { text ->
-                values[index] = text.toString().trim()
-                val valid = runCatching { SkinColor.parse(values[index]) }.getOrNull()
-                field.error = if (valid == null) getString(R.string.skin_invalid_color) else null
-                valid?.let { showSwatch(field, it) }
-                updatePreview()
-            }
-            val initial = runCatching { SkinColor.parse(values[index]) }.getOrNull()
-            field.error = if (initial == null) getString(R.string.skin_invalid_color) else null
-            initial?.let { showSwatch(field, it) }
-            colorFields.addView(field, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 10.dp })
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 20.dp; bottomMargin = 6.dp })
+        val grid = GridLayout(this).apply { columnCount = 2 }
+        entries.forEach { grid.addView(card(it, isActive(it, active)), cell()) }
+        if (withCreate) grid.addView(createCard(), cell())
+        sections.addView(grid)
+    }
+
+    private fun cell() = GridLayout.LayoutParams().apply {
+        width = 0
+        columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
+        setMargins(4.dp, 4.dp, 4.dp, 4.dp)
+    }
+
+    private fun card(entry: Entry, selected: Boolean): View {
+        val accent = color(androidx.appcompat.R.attr.colorPrimary)
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(8.dp, 8.dp, 8.dp, 6.dp)
         }
-        updatePreview()
-    }
-
-    private fun updatePreview() {
-        val palette = runCatching { SkinPalette.fromHex(if (editDark) dark else light) }.getOrNull() ?: return
-        preview.setCardBackgroundColor(palette.background)
-        preview.setStrokeColor(palette.outline)
-        previewHeadings.forEachIndexed { index, view -> view.setTextColor(palette.heading(index + 1)) }
-        previewBody.setTextColor(palette.text)
-    }
-
-    private fun showSwatch(field: TextInputLayout, value: Int) {
-        field.startIconDrawable = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setSize(20.dp, 20.dp)
-            setColor(value)
-            setStroke(1.dp, color(R.attr.inkNoteEditorBorder))
+        body.addView(SkinMiniPreview.create(this, entry.skin.palette(previewNight)))
+        val footer = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        footer.addView(TextView(this).apply {
+            text = entry.skin.name
+            textSize = 14f
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            setTextColor(color(R.attr.inkNoteTextPrimary))
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        if (selected) footer.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_check_24)
+            imageTintList = ColorStateList.valueOf(accent)
+        }, LinearLayout.LayoutParams(20.dp, 20.dp))
+        footer.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_more_vert_24)
+            imageTintList = ColorStateList.valueOf(color(R.attr.inkNoteIconColor))
+            contentDescription = getString(R.string.skin_card_actions, entry.skin.name)
+            isClickable = true
+            setOnClickListener { showActions(entry) }
+        }, LinearLayout.LayoutParams(28.dp, 28.dp))
+        body.addView(footer, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 6.dp })
+        return MaterialCardView(this).apply {
+            radius = 16.dp.toFloat()
+            cardElevation = 0f
+            setCardBackgroundColor(color(R.attr.inkNoteCardBackground))
+            strokeWidth = if (selected) 2.dp else 1.dp
+            setStrokeColor(if (selected) accent else color(R.attr.inkNoteEditorBorder))
+            contentDescription = getString(
+                if (selected) R.string.skin_card_selected else R.string.skin_card_apply,
+                entry.skin.name
+            )
+            addView(body)
+            setOnClickListener { apply(entry) }
+            setOnLongClickListener { showActions(entry); true }
         }
-        field.setStartIconTintList(null)
-        field.setStartIconCheckable(false)
-        field.startIconContentDescription = SkinColor.hex(value)
     }
 
-    private fun chooseColor(input: TextInputEditText) {
-        val colors = (Skin.Default.light.values + Skin.Default.dark.values).distinct()
-        val grid = GridLayout(this).apply { columnCount = 4; setPadding(16.dp, 12.dp, 16.dp, 12.dp) }
-        val dialog = MaterialAlertDialogBuilder(this).setTitle(R.string.skin_pick_color)
-            .setView(ScrollView(this).apply { addView(grid) })
-            .setNegativeButton(android.R.string.cancel, null).create()
-        colors.forEach { value ->
-            grid.addView(TextView(this).apply {
-                text = SkinColor.hex(value)
-                textSize = 10f
-                gravity = Gravity.CENTER
-                contentDescription = SkinColor.hex(value)
-                setTextColor(SkinColor.onColor(value))
-                background = GradientDrawable().apply {
-                    cornerRadius = 8.dp.toFloat()
-                    setColor(value)
-                    setStroke(1.dp, color(R.attr.inkNoteEditorBorder))
+    private fun createCard(): View = MaterialCardView(this).apply {
+        radius = 16.dp.toFloat()
+        cardElevation = 0f
+        setCardBackgroundColor(color(R.attr.inkNoteCardBackground))
+        strokeWidth = 1.dp
+        setStrokeColor(color(R.attr.inkNoteEditorBorder))
+        addView(TextView(this@SkinSettingsActivity).apply {
+            setText(R.string.skin_create)
+            gravity = Gravity.CENTER
+            textSize = 15f
+            setTextColor(color(androidx.appcompat.R.attr.colorPrimary))
+        }, android.widget.FrameLayout.LayoutParams(-1, 150.dp))
+        // Start from whatever is on screen now, so "new" means "tweak what I have".
+        setOnClickListener { openEditor(currentLook().copy(name = getString(R.string.skin_new_name)), null) }
+    }
+
+    private fun currentLook(): Skin = skins.active()
+        ?: BuiltInThemeSkins.skin(this, appearance.theme, themeName(appearance.theme))
+
+    private fun apply(entry: Entry) {
+        if (isActive(entry, skins.active())) return
+        when (entry) {
+            is Entry.BuiltIn -> appearance.theme = entry.theme
+            else -> skins.apply(entry.skin)
+        }
+        toast(getString(R.string.skin_switched, entry.skin.name))
+        recreate()
+    }
+
+    private fun showActions(entry: Entry) {
+        val mine = entry is Entry.Mine
+        val labels = buildList {
+            add(getString(if (mine) R.string.skin_action_edit else R.string.skin_action_customize))
+            if (mine) add(getString(R.string.skin_action_duplicate))
+            add(getString(R.string.skin_export))
+            if (mine) add(getString(R.string.skin_action_delete))
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle(entry.skin.name)
+            .setItems(labels.toTypedArray()) { _, which ->
+                when (labels[which]) {
+                    getString(R.string.skin_action_edit) -> openEditor(entry.skin, entry.skin.name)
+                    getString(R.string.skin_action_customize), getString(R.string.skin_action_duplicate) ->
+                        openEditor(entry.skin.copy(name = getString(R.string.skin_copy_name, entry.skin.name).take(64)), null)
+                    getString(R.string.skin_export) -> export(entry.skin)
+                    getString(R.string.skin_action_delete) -> confirmDelete(entry.skin)
                 }
-                setOnClickListener { input.setText(SkinColor.hex(value)); dialog.dismiss() }
-            }, GridLayout.LayoutParams().apply {
-                width = 0; height = 48.dp
-                columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
-                setMargins(4.dp, 4.dp, 4.dp, 4.dp)
-            })
-        }
-        dialog.show()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
-    private fun button(label: Int, action: () -> Unit) = MaterialButton(this).apply {
-        setText(label)
-        setOnClickListener { action() }
+    private fun openEditor(skin: Skin, replacing: String?) {
+        startActivity(SkinEditorActivity.intent(this, skin, replacing, previewNight))
     }
+
+    private fun export(skin: Skin) {
+        runCatching {
+            pendingExport = SkinJson.encode(skin)
+            val safe = skin.name.map { if (it in "\\/:*?\"<>|" || it < ' ') '_' else it }.joinToString("").trim().take(40)
+            exportSkin.launch("${safe.ifBlank { "mote-skin" }}.json")
+        }.onFailure { pendingExport = null; showError(it) }
+    }
+
+    private fun confirmDelete(skin: Skin) {
+        MaterialAlertDialogBuilder(this)
+            .setTitle(getString(R.string.skin_delete_title, skin.name))
+            .setMessage(if (skins.active() == skin) R.string.skin_delete_active_message else R.string.skin_delete_message)
+            .setPositiveButton(R.string.skin_action_delete) { _, _ ->
+                val wasActive = skins.active() == skin
+                skins.deleteFromLibrary(skin.name)
+                if (wasActive) {
+                    skins.disable()
+                    recreate()
+                } else rebuild()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun themeName(theme: AppTheme): String = getString(when (theme) {
+        AppTheme.InkNote -> R.string.theme_inknote
+        AppTheme.Catppuccin -> R.string.theme_catppuccin
+        AppTheme.TokyoNight -> R.string.theme_tokyo_night
+        AppTheme.Minimal -> R.string.theme_minimal
+    })
+
     private fun color(attribute: Int) = ThemeColors.resolve(this, attribute)
-    private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_LONG).show()
-    private fun showError(error: Throwable) = toast(getString(R.string.skin_failed, error.message ?: getString(R.string.unknown_error)))
+    private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    private fun showError(error: Throwable) =
+        Toast.makeText(this, getString(R.string.skin_failed, error.message ?: getString(R.string.unknown_error)),
+            Toast.LENGTH_LONG).show()
     private val Int.dp: Int get() = (this * resources.displayMetrics.density).toInt()
 
     override fun onSaveInstanceState(outState: Bundle) {
-        outState.putString("name", nameInput.text.toString())
-        outState.putStringArrayList("light", ArrayList(light))
-        outState.putStringArrayList("dark", ArrayList(dark))
-        outState.putBoolean("edit_dark", editDark)
-        outState.putString("pending_export", pendingExport)
+        outState.putBoolean(STATE_PREVIEW_NIGHT, previewNight)
+        outState.putString(STATE_PENDING_EXPORT, pendingExport)
         super.onSaveInstanceState(outState)
     }
 
     override fun onDestroy() {
         io.shutdown()
         super.onDestroy()
+    }
+
+    private companion object {
+        const val STATE_PREVIEW_NIGHT = "preview_night"
+        const val STATE_PENDING_EXPORT = "pending_export"
     }
 }

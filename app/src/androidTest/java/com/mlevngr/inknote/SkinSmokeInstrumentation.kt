@@ -149,18 +149,35 @@ open class SkinSmokeInstrumentation : Instrumentation() {
         val baseUri = Uri.parse("content://com.mlevngr.inknote.test.skin")
         targetContext.contentResolver.call(baseUri, "seed", SkinJson.encode(imported), null)
         pickDocument(settings, Intent.ACTION_OPEN_DOCUMENT, Uri.withAppendedPath(baseUri, "valid"), R.string.skin_import)
-        await { inputs(settings).first().text.toString() == imported.name }
+        await { SkinPreferences(targetContext).library().any { it == imported } }
         check(SkinPreferences(targetContext).active() == fixture) { "Import applied without confirmation" }
-        pickDocument(settings, Intent.ACTION_CREATE_DOCUMENT, Uri.withAppendedPath(baseUri, "export"), R.string.skin_export)
+        await { described(settings, settings.getString(R.string.skin_card_actions, imported.name)) != null }
+
+        // Export through the imported card's ⋮ menu.
+        val filter = IntentFilter(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addDataType("*/*"); addCategory(Intent.CATEGORY_OPENABLE); addCategory(Intent.CATEGORY_DEFAULT)
+        }
+        val monitor = addMonitor(filter, ActivityResult(Activity.RESULT_OK,
+            Intent().setData(Uri.withAppendedPath(baseUri, "export"))), true)
+        try {
+            runOnMainSync {
+                check(requireNotNull(described(settings, settings.getString(R.string.skin_card_actions, imported.name))).performClick())
+            }
+            waitForIdleSync()
+            val item = uiAutomation.rootInActiveWindow.findAccessibilityNodeInfosByText(settings.getString(R.string.skin_export)).last()
+            check(item.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
+            waitForIdleSync()
+        } finally { removeMonitor(monitor) }
         await {
             runCatching {
                 val stream = requireNotNull(targetContext.contentResolver.openInputStream(Uri.withAppendedPath(baseUri, "export")))
                 stream.use(SkinJson::read) == imported
             }.getOrDefault(false)
         }
+        val before = SkinPreferences(targetContext).library()
         pickDocument(settings, Intent.ACTION_OPEN_DOCUMENT, Uri.withAppendedPath(baseUri, "invalid"), R.string.skin_import)
         SystemClock.sleep(400)
-        check(inputs(settings).first().text.toString() == imported.name)
+        check(SkinPreferences(targetContext).library() == before) { "Invalid skin changed the library" }
         check(SkinPreferences(targetContext).active() == fixture)
         val bitmap = uiAutomation.takeScreenshot()
         File(targetContext.filesDir, "skin-settings.png").outputStream().use {
@@ -171,38 +188,50 @@ open class SkinSmokeInstrumentation : Instrumentation() {
 
     private fun editPalette() {
         SkinPreferences(targetContext).disable()
-        val settings = open(SkinSettingsActivity::class.java)
+        @Suppress("UNCHECKED_CAST")
+        val editor = startActivitySync(
+            SkinEditorActivity.intent(targetContext, Skin.Default, null, night = false)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        ) as SkinEditorActivity
+        activities += editor
+        waitForIdleSync()
+        fun slot(label: Int) {
+            val description = editor.getString(R.string.skin_edit_slot, editor.getString(label))
+            // The preview and the slot strip both expose the slot; either selects it.
+            check(requireNotNull(described(editor, description)).performClick())
+        }
         runOnMainSync {
-            val picker = views(settings.window.decorView).first {
-                it.contentDescription?.toString() == settings.getString(R.string.skin_pick_color)
-            }
-            check(picker.performClick())
+            val fields = inputs(editor)
+            fields[0].setText("编辑后的皮肤")
+            slot(R.string.skin_background)
+            fields[1].setText("#F9F3E8")
+            slot(R.string.skin_heading_1)
+            fields[1].setText("#883377")
+            click(editor, R.string.skin_dark)
         }
         waitForIdleSync()
-        val preset = uiAutomation.rootInActiveWindow.findAccessibilityNodeInfosByText("#7C3AED").first()
-        check(preset.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK))
-        await { inputs(settings)[1].text.toString() == "#7C3AED" }
         runOnMainSync {
-            click(settings, R.string.skin_dark)
-            inputs(settings)[8].setText("#99CCEE")
-            click(settings, R.string.skin_light)
-            check(inputs(settings)[1].text.toString() == "#7C3AED") { "Switching modes discarded the light draft" }
+            slot(R.string.skin_heading_1)
+            inputs(editor)[1].setText("#99CCEE")
+            click(editor, R.string.skin_light)
         }
+        waitForIdleSync()
         runOnMainSync {
-            val fields = inputs(settings)
-            fields[0].setText("编辑后的皮肤")
-            fields[1].setText("#F9F3E8")
-            fields[8].setText("#883377")
-            click(settings, R.string.skin_apply)
+            check(inputs(editor)[1].text.toString() == "#883377") { "Switching modes discarded the light draft" }
+            click(editor, R.string.skin_save_apply)
         }
         val saved = requireNotNull(SkinPreferences(targetContext).active())
         check(saved.name == "编辑后的皮肤")
         check(saved.light.background == SkinColor.parse("#F9F3E8"))
         check(saved.light.heading(1) == SkinColor.parse("#883377"))
         check(saved.dark.heading(1) == SkinColor.parse("#99CCEE"))
+        check(saved in SkinPreferences(targetContext).library()) { "Saved skin missing from my skins" }
         val main = open(MainActivity::class.java)
         check(ThemeColors.resolve(main, R.attr.inkNoteAppBackground) == saved.light.background)
     }
+
+    private fun described(activity: Activity, description: String): View? =
+        views(activity.window.decorView).firstOrNull { it.contentDescription?.toString() == description && it.isShown }
 
     private fun <T : Activity> open(type: Class<T>): T {
         @Suppress("UNCHECKED_CAST")
